@@ -12,8 +12,9 @@ use argus_core::models::AgentCli;
 use argus_core::source::{
     Observation, RawFrame, SourceFamily, SourceKind, SourceMeta, SourceOrigin,
 };
+use argus_core::views::stats::JobStats;
 use argus_core::views::{Projection, ViewMask, ViewSet, ViewStamp};
-use argus_core::{Ledger, LedgerError, Reading, Submitted, replay};
+use argus_core::{Ledger, LedgerError, Reading, Submitted, replay, resume};
 
 fn scratch(name: &str) -> PathBuf {
     static N: AtomicU32 = AtomicU32::new(0);
@@ -562,4 +563,89 @@ fn a_source_is_listed_paged_and_pruned_whole() {
     drop(ledger);
     let reopened = TestLedger::open(&dir).unwrap();
     assert!(matches!(reopened.raw(&ids[0]), Err(LedgerError::Pruned(_))));
+}
+
+/// A ledger directory holding one transcript with `lines`.
+fn stats_dir(name: &str, lines: &[&str]) -> PathBuf {
+    let dir = scratch(name);
+    let mut ledger = TestLedger::open(&dir).unwrap();
+    let first = transcript(run(1), "/h/first.jsonl");
+    ledger.open_source(first.clone()).unwrap();
+    ledger.observe(first.id, frames(lines, 0)).unwrap();
+    ledger.flush().unwrap();
+    dir
+}
+
+fn append(dir: &Path, lines: &[&str], start: u64) {
+    let mut ledger = TestLedger::open(dir).unwrap();
+    let first = transcript(run(1), "/h/first.jsonl");
+    ledger.observe(first.id, frames(lines, start)).unwrap();
+    ledger.flush().unwrap();
+}
+
+fn prompts(stats: &JobStats) -> u64 {
+    let hours = stats.runs.values().flat_map(|r| r.hours.values());
+    hours.map(|c| c.prompts).sum()
+}
+
+/// Analytics resume each job from its checkpoint: what was added since is folded on
+/// top, and records it already applied (with their dedup state) stay applied once.
+#[test]
+fn a_checkpoint_resumes_to_what_a_full_replay_folds() {
+    let dir = stats_dir("ckpt-resume", &LINES[..1]);
+    let (before, saved) = resume::<JobStats>(&dir, None).unwrap();
+    assert_eq!(before, replay::<JobStats>(&dir, None).unwrap().0);
+    assert_eq!(prompts(&before), 1);
+
+    let start = LINES[0].len() as u64 + 1;
+    append(&dir, &LINES[1..], start);
+    let mut ledger = TestLedger::open(&dir).unwrap();
+    let resumed = transcript(run(2), "/h/resumed.jsonl");
+    ledger.open_source(resumed.clone()).unwrap();
+    ledger.observe(resumed.id, frames(LINES, 0)).unwrap();
+    ledger.flush().unwrap();
+    drop(ledger);
+
+    let (after, again) = resume::<JobStats>(&dir, Some(&saved)).unwrap();
+    let (full, _) = replay::<JobStats>(&dir, None).unwrap();
+    assert_eq!(after, full);
+    assert_eq!(prompts(&after), 1, "the copied prompt counts once");
+    let (from_again, _) = resume::<JobStats>(&dir, Some(&again)).unwrap();
+    assert_eq!(
+        from_again, full,
+        "a checkpoint of a resumed fold resumes too"
+    );
+}
+
+/// The frames a checkpoint covers are not folded again: its state stands in for them.
+#[test]
+fn a_checkpoint_stands_in_for_the_frames_it_covers() {
+    let counted = stats_dir("ckpt-counted", &LINES[..1]);
+    let other = stats_dir("ckpt-other", &LINES[2..]);
+    let (_, saved) = resume::<JobStats>(&counted, None).unwrap();
+    assert_eq!(prompts(&replay::<JobStats>(&other, None).unwrap().0), 0);
+
+    let (stats, _) = resume::<JobStats>(&other, Some(&saved)).unwrap();
+    assert_eq!(prompts(&stats), 1);
+}
+
+/// A checkpoint is rebuilt, not trusted, when the logs no longer hold what it applied:
+/// a log is shorter than its cursor, a log it read is gone, or the bytes are not one.
+#[test]
+fn a_checkpoint_the_logs_no_longer_hold_is_rebuilt() {
+    let longer = stats_dir("ckpt-longer", LINES);
+    let (_, saved) = resume::<JobStats>(&longer, None).unwrap();
+
+    let shorter = stats_dir("ckpt-shorter", &LINES[2..]);
+    let (stats, _) = resume::<JobStats>(&shorter, Some(&saved)).unwrap();
+    assert_eq!(stats, replay::<JobStats>(&shorter, None).unwrap().0);
+    assert_eq!(prompts(&stats), 0);
+
+    let empty = scratch("ckpt-empty");
+    drop(TestLedger::open(&empty).unwrap());
+    let (stats, _) = resume::<JobStats>(&empty, Some(&saved)).unwrap();
+    assert_eq!(stats, JobStats::default());
+
+    let (stats, _) = resume::<JobStats>(&longer, Some(b"not a checkpoint")).unwrap();
+    assert_eq!(stats, replay::<JobStats>(&longer, None).unwrap().0);
 }

@@ -5,7 +5,7 @@
 //! authorship and scope validation, view-dependent admission, submission dedup, record
 //! dedup, fsync policy, decoding, cursor bookkeeping, and fan-out to every view.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use argus_log::{
@@ -14,12 +14,12 @@ use argus_log::{
 };
 
 use crate::adapters;
-use crate::codec::{self, ActorHeader};
+use crate::codec::{self, ActorHeader, StoredCheckpoint};
 use crate::event::{Author, DedupKey, Event, Rejected};
 use crate::fact::{Fact, FactBody};
 use crate::ids::*;
-use crate::source::{AgentEvent, Decoded, Observation, RawFrame, SourceMeta};
-use crate::views::{JobViews, MetaViews, Projection, ViewSet, reads};
+use crate::source::{AgentEvent, Decoded, Observation, RawFrame, SourceKind, SourceMeta};
+use crate::views::{Checkpoint, JobViews, MetaViews, Projection, ViewSet, reads};
 
 pub type JobLedger = Ledger<JobViews>;
 pub type MetaLedger = Ledger<MetaViews>;
@@ -468,50 +468,150 @@ pub fn replay<P: Projection>(
     Ok((projection, applied))
 }
 
+/// Like `replay`, from the checkpoint `saved` when it still holds (`usable`), else from
+/// the start. Returns the view and the checkpoint of where this fold ended, for the
+/// caller to store in place of `saved`.
+pub fn resume<P: Checkpoint>(
+    dir: &Path,
+    saved: Option<&[u8]>,
+) -> Result<(P, Vec<u8>), LedgerError> {
+    let logs = Logs::open(&LogDir::new(dir), reads::<P>)?;
+    let start = saved
+        .and_then(codec::decode_checkpoint)
+        .and_then(|saved| usable::<P>(saved, &logs));
+    let (mut view, applied) = start.unwrap_or_default();
+    let applied = logs.fold(applied, &mut |fact| {
+        view.apply(fact);
+    })?;
+    let checkpoint = codec::encode_checkpoint(&StoredCheckpoint {
+        view: P::NAME.to_owned(),
+        version: P::VERSION,
+        decoders: logs.decoders(),
+        frames: applied.frames.last_applied().collect(),
+        records: applied.records.into_iter().collect(),
+        repeats: applied.repeats,
+        state: view.save(),
+    });
+    Ok((view, checkpoint))
+}
+
+/// The view and `Applied` a checkpoint holds, if it was built by this view and these
+/// decoders over a prefix of these logs. A log it read that is now gone or shorter
+/// (pruned, or a torn tail cut on reopen) means the logs no longer hold what it applied.
+fn usable<P: Checkpoint>(saved: StoredCheckpoint, logs: &Logs) -> Option<(P, Applied)> {
+    let built_here = saved.view == P::NAME
+        && saved.version == P::VERSION
+        && saved
+            .decoders
+            .iter()
+            .all(|&(kind, v)| adapters::decoder_version(kind) == v);
+    let held = saved
+        .frames
+        .iter()
+        .all(|id| logs.len(&id.actor).is_some_and(|len| id.seq.get() < len));
+    if !(built_here && held) {
+        return None;
+    }
+    let applied = Applied {
+        frames: Cursor::after(saved.frames),
+        records: saved.records.into_iter().collect(),
+        repeats: saved.repeats,
+    };
+    Some((P::load(&saved.state)?, applied))
+}
+
+/// Every authored log and every wanted source log of a directory, opened for one fold.
+struct Logs {
+    readers: Vec<LogReader>,
+    headers: BTreeMap<ActorKey, ActorHeader>,
+}
+
+impl Logs {
+    fn open(dir: &LogDir, wants: fn(&SourceMeta) -> bool) -> Result<Self, LedgerError> {
+        let mut readers = Vec::new();
+        let mut headers = BTreeMap::new();
+        for actor in dir.actors()? {
+            let reader = LogReader::open(dir, &actor)?;
+            let header = parse_header(&actor, reader.header())?;
+            if let ActorHeader::Source(meta) = &header
+                && !wants(meta)
+            {
+                continue;
+            }
+            readers.push(reader);
+            headers.insert(actor, header);
+        }
+        Ok(Logs { readers, headers })
+    }
+
+    /// Frames stored in `actor`'s log, if it is one of these.
+    fn len(&self, actor: &ActorKey) -> Option<u64> {
+        let reader = self.readers.iter().find(|r| r.actor() == actor)?;
+        Some(reader.len())
+    }
+
+    /// The decoder version of each source kind among these logs.
+    fn decoders(&self) -> Vec<(SourceKind, u32)> {
+        let kinds: BTreeSet<SourceKind> = self
+            .headers
+            .values()
+            .filter_map(|h| match h {
+                ActorHeader::Source(meta) => Some(meta.kind),
+                ActorHeader::Author(_) => None,
+            })
+            .collect();
+        kinds
+            .into_iter()
+            .map(|kind| (kind, adapters::decoder_version(kind)))
+            .collect()
+    }
+
+    /// The logs merged by stamp from `applied` on, each frame once (`Applied::frames`),
+    /// each record once.
+    fn fold(
+        &self,
+        mut applied: Applied,
+        apply: &mut dyn FnMut(&Fact<'_>),
+    ) -> Result<Applied, LedgerError> {
+        let mut iters = Vec::new();
+        for reader in &self.readers {
+            iters.push(reader.iter_from(applied.frames.next_for(reader.actor()))?);
+        }
+        for frame in merge_by_stamp(iters) {
+            let frame = frame?;
+            match applied.frames.admit(&frame.id) {
+                Admit::Seen => continue,
+                Admit::Gap { expected } => {
+                    return Err(corrupt(
+                        &frame.id,
+                        &format!("expected seq {}", expected.get()),
+                    ));
+                }
+                Admit::Fresh => {}
+            }
+            let header = &self.headers[&frame.id.actor];
+            apply_frame(
+                &mut applied,
+                header,
+                &frame.id,
+                frame.stamp,
+                &frame.payload,
+                apply,
+            )?;
+        }
+        Ok(applied)
+    }
+}
+
 /// Shared by `Ledger::open` and `replay`: every authored log and every wanted source log,
-/// merged by stamp, each frame once (`Applied::frames`), each record once.
+/// merged by stamp, each frame once, each record once.
 fn fold(
     dir: &LogDir,
-    mut applied: Applied,
+    applied: Applied,
     wants: fn(&SourceMeta) -> bool,
     apply: &mut dyn FnMut(&Fact<'_>),
 ) -> Result<Applied, LedgerError> {
-    let mut headers = BTreeMap::new();
-    let mut iters = Vec::new();
-    for actor in dir.actors()? {
-        let reader = LogReader::open(dir, &actor)?;
-        let header = parse_header(&actor, reader.header())?;
-        if let ActorHeader::Source(meta) = &header
-            && !wants(meta)
-        {
-            continue;
-        }
-        iters.push(reader.iter_from(applied.frames.next_for(&actor))?);
-        headers.insert(actor, header);
-    }
-    for frame in merge_by_stamp(iters) {
-        let frame = frame?;
-        match applied.frames.admit(&frame.id) {
-            Admit::Seen => continue,
-            Admit::Gap { expected } => {
-                return Err(corrupt(
-                    &frame.id,
-                    &format!("expected seq {}", expected.get()),
-                ));
-            }
-            Admit::Fresh => {}
-        }
-        let header = &headers[&frame.id.actor];
-        apply_frame(
-            &mut applied,
-            header,
-            &frame.id,
-            frame.stamp,
-            &frame.payload,
-            apply,
-        )?;
-    }
-    Ok(applied)
+    Logs::open(dir, wants)?.fold(applied, apply)
 }
 
 /// One stored frame to facts: the one path both live and replay take, so they agree.
@@ -613,4 +713,46 @@ fn actor_key(header: &ActorHeader) -> ActorKey {
         ActorHeader::Source(meta) => format!("src-{}", meta.id.0),
     };
     ActorKey::new(&key).expect("lowercase UUIDs and fixed names are valid actor keys")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::stats::JobStats;
+
+    fn saved(view: &str, version: u32, decoders: Vec<(SourceKind, u32)>) -> StoredCheckpoint {
+        StoredCheckpoint {
+            view: view.into(),
+            version,
+            decoders,
+            frames: Vec::new(),
+            records: Vec::new(),
+            repeats: 0,
+            state: JobStats::default().save(),
+        }
+    }
+
+    /// A fixed decoder or a changed view makes every checkpoint built before it unusable.
+    #[test]
+    fn a_checkpoint_is_usable_only_with_the_view_and_decoders_that_built_it() {
+        let no_logs = Logs {
+            readers: Vec::new(),
+            headers: BTreeMap::new(),
+        };
+        let kind = SourceKind::ClaudeTranscript;
+        let now = adapters::decoder_version(kind);
+        let usable = |c| usable::<JobStats>(c, &no_logs).is_some();
+        assert!(usable(saved("stats", JobStats::VERSION, vec![(kind, now)])));
+        assert!(!usable(saved(
+            "stats",
+            JobStats::VERSION,
+            vec![(kind, now - 1)]
+        )));
+        assert!(!usable(saved(
+            "stats",
+            JobStats::VERSION - 1,
+            vec![(kind, now)]
+        )));
+        assert!(!usable(saved("log", JobStats::VERSION, vec![(kind, now)])));
+    }
 }

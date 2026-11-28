@@ -1,12 +1,13 @@
-//! The stored JSON form of authored events. Logs keep these bytes forever, so the
-//! format is pinned by a golden test, and every type reachable from `Event` is listed
-//! here once.
+//! The stored JSON forms: authored events, and checkpoints. Logs keep event bytes
+//! forever, so that format is pinned by a golden test, and every type reachable from
+//! `Event` is listed here once. A checkpoint is a cache, rebuilt when its form changes.
 //!
 //! Structs are objects keyed by field name; a `None` field is left out. Enums are
 //! externally tagged: `"Unit"` or `{"Variant": {...}}` / `{"Variant": value}`. The macros
 //! destructure and construct every field, so a field or variant added to a type fails to
 //! compile until it is listed here.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
@@ -17,8 +18,10 @@ use crate::event::*;
 use crate::ids::*;
 use crate::models::{AgentCli, Effort, ModelChoice};
 use crate::period::Period;
-use crate::period::{BucketWidth, Window};
-use crate::source::{SourceKind, SourceMeta, SourceOrigin};
+use crate::period::{BucketWidth, HourBucket, Window};
+use crate::source::{SourceKind, SourceMeta, SourceOrigin, TokenUsage};
+use crate::views::Checkpoint;
+use crate::views::stats::{Counters, JobStats, RunStats};
 
 /// Header of every log; decides how its frames are read.
 #[derive(Clone, Debug)]
@@ -550,6 +553,124 @@ wire_enum! {
     }
 }
 
+// Checkpoints: a cache of a projection and its `ledger::Applied`, not a stored fact. A
+// change to these forms needs no migration; bump `CHECKPOINT_FORMAT` (or the view's
+// `VERSION`) and every old checkpoint is rebuilt.
+
+/// The form of the checkpoint file itself, around the view's own state.
+const CHECKPOINT_FORMAT: u32 = 1;
+
+/// One checkpoint file: what it was built with, how far it got, and the view's state.
+#[derive(Debug, PartialEq)]
+pub(crate) struct StoredCheckpoint {
+    pub view: String,
+    pub version: u32,
+    /// The decoder version of each source kind among the logs it read.
+    pub decoders: Vec<(SourceKind, u32)>,
+    /// The last frame applied from each log (`Cursor::last_applied`).
+    pub frames: Vec<argus_log::EventId>,
+    /// Each applied agent record and the frame that owns it.
+    pub records: Vec<(RecordKey, argus_log::EventId)>,
+    pub repeats: u64,
+    /// `Checkpoint::save` of the view.
+    pub state: Vec<u8>,
+}
+
+pub(crate) fn encode_checkpoint(c: &StoredCheckpoint) -> Vec<u8> {
+    let state = argus_json::parse(&c.state).unwrap_or(Json::Null);
+    let v = obj(vec![
+        ("format", Some(CHECKPOINT_FORMAT.to_json())),
+        ("view", Some(c.view.to_json())),
+        ("version", Some(c.version.to_json())),
+        ("decoders", Some(c.decoders.to_json())),
+        ("frames", Some(c.frames.to_json())),
+        ("records", Some(c.records.to_json())),
+        ("repeats", Some(c.repeats.to_json())),
+        ("state", Some(state)),
+    ]);
+    argus_json::write(&v).into_bytes()
+}
+
+/// `None` for anything but a checkpoint in the current format.
+pub(crate) fn decode_checkpoint(bytes: &[u8]) -> Option<StoredCheckpoint> {
+    let v = argus_json::parse(bytes).ok()?;
+    let f = fields_of(&v).ok()?;
+    if u32::from_field(field(f, "format")).ok()? != CHECKPOINT_FORMAT {
+        return None;
+    }
+    Some(StoredCheckpoint {
+        view: Wire::from_field(field(f, "view")).ok()?,
+        version: Wire::from_field(field(f, "version")).ok()?,
+        decoders: Wire::from_field(field(f, "decoders")).ok()?,
+        frames: Wire::from_field(field(f, "frames")).ok()?,
+        records: Wire::from_field(field(f, "records")).ok()?,
+        repeats: Wire::from_field(field(f, "repeats")).ok()?,
+        state: argus_json::write(field(f, "state")?).into_bytes(),
+    })
+}
+
+impl<A: Wire, B: Wire> Wire for (A, B) {
+    fn to_json(&self) -> Json {
+        Json::Arr(vec![self.0.to_json(), self.1.to_json()])
+    }
+    fn from_json(v: &Json) -> R<Self> {
+        match v {
+            Json::Arr(pair) if pair.len() == 2 => {
+                Ok((A::from_json(&pair[0])?, B::from_json(&pair[1])?))
+            }
+            _ => Err("expected a pair".into()),
+        }
+    }
+}
+
+/// A map is its entries as pairs, in key order.
+impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
+    fn to_json(&self) -> Json {
+        Json::Arr(
+            self.iter()
+                .map(|(k, v)| Json::Arr(vec![k.to_json(), v.to_json()]))
+                .collect(),
+        )
+    }
+    fn from_json(v: &Json) -> R<Self> {
+        Vec::<(K, V)>::from_json(v).map(|pairs| pairs.into_iter().collect())
+    }
+}
+
+impl<T: Wire + Ord> Wire for BTreeSet<T> {
+    fn to_json(&self) -> Json {
+        Json::Arr(self.iter().map(T::to_json).collect())
+    }
+    fn from_json(v: &Json) -> R<Self> {
+        Vec::<T>::from_json(v).map(|items| items.into_iter().collect())
+    }
+}
+
+wire_text! {
+    argus_log::EventId => |x| x.to_string(), |s| argus_log::EventId::parse(s);
+}
+
+wire_newtype!(HourBucket(i64), RecordKey(String), ToolName(String));
+
+wire_struct! {
+    TokenUsage { input, output, cache_read, cache_write }
+    Counters {
+        prompts, replies, tool_calls, tool_errors, input_tokens, output_tokens,
+        cache_read_tokens, cache_write_tokens, human_inputs, review_findings,
+    }
+    RunStats { cli, models, hours, tools }
+    JobStats { job, runs, usage }
+}
+
+impl Checkpoint for JobStats {
+    fn save(&self) -> Vec<u8> {
+        argus_json::write(&self.to_json()).into_bytes()
+    }
+    fn load(bytes: &[u8]) -> Option<Self> {
+        JobStats::from_json(&argus_json::parse(bytes).ok()?).ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
@@ -967,5 +1088,63 @@ mod tests {
             Event::Decided { tree, .. } => assert_eq!(tree, None),
             other => panic!("{other:?}"),
         }
+    }
+
+    fn some_stats() -> crate::views::stats::JobStats {
+        use crate::period::HourBucket;
+        use crate::source::TokenUsage;
+        use crate::views::stats::{Counters, JobStats, RunStats};
+        let hour = HourBucket(493_000);
+        let mut run = RunStats {
+            cli: Some(AgentCli::Codex),
+            ..RunStats::default()
+        };
+        run.models.insert(ModelId("gpt-5.5".into()));
+        let counters = Counters {
+            prompts: 2,
+            output_tokens: u64::MAX,
+            ..Counters::default()
+        };
+        run.hours.insert(hour, counters);
+        let tools = [(ToolName("Bash".into()), 3)].into_iter().collect();
+        run.tools.insert(hour, tools);
+        let mut stats = JobStats {
+            job: Some(JobId(Id128(7))),
+            ..JobStats::default()
+        };
+        stats.runs.insert(RunId(Id128(1)), run);
+        let usage = TokenUsage {
+            input: 1,
+            output: 9,
+            ..TokenUsage::default()
+        };
+        stats
+            .usage
+            .insert((RunId(Id128(1)), "msg_1".into()), (hour, usage));
+        stats
+    }
+
+    #[test]
+    fn a_checkpoint_round_trips_through_its_stored_form() {
+        use super::{StoredCheckpoint, decode_checkpoint, encode_checkpoint};
+        use crate::source::SourceKind;
+        use crate::views::Checkpoint;
+        use crate::views::stats::JobStats;
+        let stats = some_stats();
+        assert_eq!(JobStats::load(&stats.save()), Some(some_stats()));
+
+        let frame = |s: &str| argus_log::EventId::parse(s).unwrap();
+        let saved = StoredCheckpoint {
+            view: "stats".into(),
+            version: 2,
+            decoders: vec![(SourceKind::ClaudeTranscript, 3)],
+            frames: vec![frame("src-a:4"), frame("human:0")],
+            records: vec![(RecordKey("u-1".into()), frame("src-a:0"))],
+            repeats: 1,
+            state: stats.save(),
+        };
+        assert_eq!(decode_checkpoint(&encode_checkpoint(&saved)), Some(saved));
+        assert_eq!(decode_checkpoint(b"{\"format\":0}"), None);
+        assert_eq!(decode_checkpoint(b"not json"), None);
     }
 }
