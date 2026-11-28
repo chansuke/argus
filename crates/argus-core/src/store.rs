@@ -1,7 +1,9 @@
 //! The data root: `<root>/jobs/<job-id>/` (one ledger per job), `<root>/meta/` (the meta
-//! ledger), `<root>/checkpoints/`. Default root: `$XDG_DATA_HOME/argus`.
+//! ledger), `<root>/checkpoints/<job-id>/<view>.ckpt` (`Store::resume`). Default root:
+//! `$XDG_DATA_HOME/argus`.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use argus_log::LogError;
 
@@ -9,6 +11,7 @@ use crate::adapters::llm::{self, InsightSession};
 use crate::ids::*;
 use crate::ledger::{JobLedger, LedgerError, MetaLedger};
 use crate::period::Period;
+use crate::views::Checkpoint;
 use crate::views::runs::Runs;
 use crate::views::stats::{Analytics, JobStats};
 use crate::views::timeline::Timeline;
@@ -20,7 +23,7 @@ pub struct Store {
 
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self, LedgerError> {
-        for dir in ["jobs", "meta"] {
+        for dir in ["jobs", "meta", "checkpoints"] {
             std::fs::create_dir_all(root.join(dir)).map_err(LogError::from)?;
         }
         Ok(Store { root })
@@ -53,19 +56,36 @@ impl Store {
     }
 
     /// Store-wide analytics without opening any ledger for writing: each job's `JobStats`
-    /// replayed from its logs (`ledger::replay`, safe while a host writes).
-    ///
-    /// TODO: start each replay from `checkpoints/<job>/stats.ckpt` (the projection plus its
-    /// `ledger::Applied`, so record dedup survives) when usable, and save the new one
-    /// (temp file + rename). Until then every call replays every job in full.
+    /// replayed from its logs (`ledger::resume`, safe while a host writes), going on from
+    /// the job's checkpoint when it still holds.
     pub fn analytics(&self) -> Result<Analytics, LedgerError> {
         let mut analytics = Analytics::default();
         for job in self.jobs()? {
-            let dir = self.root.join("jobs").join(job.0.to_string());
-            let (stats, _) = crate::ledger::replay::<JobStats>(&dir, None)?;
-            analytics.jobs.insert(job, stats);
+            analytics.jobs.insert(job, self.resume::<JobStats>(job)?);
         }
         Ok(analytics)
+    }
+
+    /// `P` over `job`'s logs from `checkpoints/<job>/<view>.ckpt`, then the checkpoint of
+    /// where it got to in its place. A checkpoint is a cache: one that is missing, torn,
+    /// or stale is rebuilt from the logs, so it is written without fsync, and two readers
+    /// racing to replace it each write a whole file of their own (temp file + rename).
+    fn resume<P: Checkpoint>(&self, job: JobId) -> Result<P, LedgerError> {
+        let id = job.0.to_string();
+        let dir = self.root.join("checkpoints").join(&id);
+        let path = dir.join(format!("{}.ckpt", P::NAME));
+        let saved = std::fs::read(&path).ok();
+        let (view, checkpoint) =
+            crate::ledger::resume::<P>(&self.root.join("jobs").join(&id), saved.as_deref())?;
+        if saved.as_deref() != Some(checkpoint.as_slice()) {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(".{}.{}-{n}.tmp", P::NAME, std::process::id()));
+            std::fs::create_dir_all(&dir).map_err(LogError::from)?;
+            std::fs::write(&tmp, &checkpoint).map_err(LogError::from)?;
+            std::fs::rename(&tmp, &path).map_err(LogError::from)?;
+        }
+        Ok(view)
     }
 
     /// The exact prompt for an insight run over `period` (`adapters::llm::insight_prompt`):

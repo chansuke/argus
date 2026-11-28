@@ -124,6 +124,49 @@ fn analytics_read_every_job_while_its_host_holds_it() {
     drop(ledger);
 }
 
+/// Each analytics read stores where every job's stats got to, and the next read goes on
+/// from there: what was added since counts, nothing counts twice.
+#[test]
+fn analytics_go_on_from_each_jobs_checkpoint() {
+    use argus_core::ids::Attempt;
+    use argus_core::source::{SourceKind, SourceMeta, SourceOrigin};
+    let root = scratch();
+    let store = Store::open(root.clone()).unwrap();
+    let (job, run, mut ledger) = job_with_a_transcript(&store, &root);
+    let prompts = |store: &Store| -> u64 {
+        let analytics = store.analytics().unwrap();
+        let hours = analytics.jobs[&job].runs[&run].hours.values();
+        hours.map(|c| c.prompts).sum()
+    };
+    assert_eq!(prompts(&store), 1);
+    let checkpoint = root
+        .join("checkpoints")
+        .join(job.0.to_string())
+        .join("stats.ckpt");
+    assert!(checkpoint.is_file(), "{checkpoint:?}");
+
+    let origin = SourceOrigin::File(PathBuf::from("/h/.claude/projects/w/s.jsonl"));
+    let meta = SourceMeta {
+        id: SourceMeta::derive_id(run, Attempt(0), &origin),
+        run,
+        attempt: Attempt(0),
+        kind: SourceKind::ClaudeTranscript,
+        origin,
+    };
+    let source = meta.id;
+    let stored = ledger.open_source(meta).unwrap().resume_at;
+    let line = r#"{"parentUuid":"a-2","type":"user","message":{"role":"user","content":"and the docs"},"uuid":"u-2","timestamp":"2026-10-24T03:20:00.000Z"}"#;
+    let frames = SourceKind::ClaudeTranscript
+        .framer(stored)
+        .push(format!("{line}\n").as_bytes());
+    ledger.observe(source, frames).unwrap();
+    ledger.flush().unwrap();
+
+    assert_eq!(prompts(&store), 2);
+    assert_eq!(prompts(&store), 2, "a read from a fresh checkpoint");
+    drop(ledger);
+}
+
 #[test]
 fn an_insight_prompt_lists_each_jobs_moments_inside_the_period() {
     use argus_core::ids::UnixMillis;
