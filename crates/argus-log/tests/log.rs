@@ -337,6 +337,25 @@ fn cursor_applies_each_frame_once() {
     assert_eq!(cursor, live);
 }
 
+/// A checkpoint stores a cursor as the last frame applied per actor; a cursor rebuilt
+/// from them admits exactly what the original would.
+#[test]
+fn a_cursor_is_rebuilt_from_its_last_applied_frames() {
+    let id = |s: &str| EventId::parse(s).unwrap();
+    let mut cursor = Cursor::default();
+    for s in ["a:0", "b:0", "a:1", "a:2"] {
+        assert_eq!(cursor.admit(&id(s)), Admit::Fresh);
+    }
+    let last: Vec<EventId> = cursor.last_applied().collect();
+    assert_eq!(last, vec![id("a:2"), id("b:0")]);
+
+    let mut rebuilt = Cursor::after(last);
+    assert_eq!(rebuilt, cursor);
+    assert_eq!(rebuilt.admit(&id("a:2")), Admit::Seen);
+    assert_eq!(rebuilt.admit(&id("b:1")), Admit::Fresh);
+    assert_eq!(Cursor::after(Vec::new()), Cursor::default());
+}
+
 #[test]
 fn cursor_reports_a_skipped_frame() {
     let mut cursor = Cursor::default();

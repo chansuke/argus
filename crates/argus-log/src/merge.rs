@@ -102,4 +102,21 @@ impl Cursor {
     pub fn iter(&self) -> impl Iterator<Item = (&ActorKey, Seq)> {
         self.next.iter().map(|(k, v)| (k, *v))
     }
+    /// The last frame applied from each actor, in actor order: the stored form of a
+    /// cursor (a checkpoint), turned back into one by [`Cursor::after`].
+    pub fn last_applied(&self) -> impl Iterator<Item = EventId> + '_ {
+        self.next.iter().map(|(actor, next)| EventId {
+            actor: actor.clone(),
+            seq: Seq::from_persisted(next.get() - 1),
+        })
+    }
+    /// The cursor that has applied every frame up to and including each of `last`.
+    pub fn after(last: impl IntoIterator<Item = EventId>) -> Cursor {
+        let mut next = BTreeMap::new();
+        for id in last {
+            let entry = next.entry(id.actor).or_insert(Seq::FIRST);
+            *entry = (*entry).max(id.seq.next());
+        }
+        Cursor { next }
+    }
 }
