@@ -144,7 +144,7 @@ await api.answer_permission({ request_id: requestId(), job, run, answer: "Allow"
 
 ## Tradeoffs accepted
 
-- We accept re-decoding raw JSON on every job open in exchange for adapter fixes that repair history. Job views are fully replayed on host start (unverified estimate: well under a second for tens of thousands of records); only `JobStats` is checkpointed, together with its `Applied` state.
+- We accept re-decoding raw JSON on every job open in exchange for adapter fixes that repair history. Job views are fully replayed on host start (unverified estimate: well under a second for tens of thousands of records); only `JobStats` is checkpointed (`checkpoints/<job>/stats.ckpt`), together with its `Applied` state. A checkpoint is a cache: it is rebuilt from the logs when its view or a decoder changed, or a log it read is gone or shorter.
 - We accept duplicated disk (transcripts copied in, PTY bytes kept for `terminal_days`) in exchange for logs that survive Claude Code's own cleanup and stay complete as assets.
 - We accept full LLM prompts stored inside request events in exchange for an audit trail of exactly what each model was asked.
 - We accept one sequencer per ledger in exchange for replay order equal to live order and atomic check-then-append (head-only decisions, merge approval).
@@ -205,4 +205,4 @@ await api.answer_permission({ request_id: requestId(), job, run, answer: "Allow"
 
 ## Next implementation step
 
-Every view in `JobViews` folds facts; the glance, the review packet, `policy::decide`, the Claude, TLC, and Lean commands, the runner (PTY, capture, watch, cancel, input), snapshots, merges, and a job's ledger loop are done. Next: `Host::start` and the API handler, so the desktop app can drive a job. Codex, EAS device checks, and permission keystrokes wait for a verified CLI. `JobStats` checkpoints, `Analytics::slice`, and `Period::parse` wait for the analytics screen.
+Every view in `JobViews` folds facts; the glance, the review packet, `policy::decide`, the Claude, TLC, and Lean commands, the runner (PTY, capture, watch, cancel, input), snapshots, merges, and a job's ledger loop are done. Next: `Host::start` and the API handler, so the desktop app can drive a job. Codex, EAS device checks, and permission keystrokes wait for a verified CLI. `Analytics::slice` and `Period::parse` wait for the analytics screen.
