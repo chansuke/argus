@@ -26,7 +26,7 @@
 #![expect(
     dead_code,
     unused_variables,
-    reason = "unimplemented stubs (EAS device checks, insights, checkpoints) take arguments and hold items they do not use yet"
+    reason = "unimplemented stubs (EAS device checks, insights) take arguments and hold items they do not use yet"
 )]
 
 mod adapters;
@@ -47,6 +47,6 @@ pub mod views;
 
 pub use ledger::{
     Applied, JobLedger, Ledger, LedgerError, MetaLedger, RawRecord, Reading, SourceCursor,
-    Submitted, replay,
+    Submitted, replay, resume,
 };
 pub use store::Store;

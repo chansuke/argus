@@ -1,6 +1,6 @@
 //! Conversation analytics. Per job: hourly counters per agent run (`JobStats`, a
-//! checkpointable projection). Store-wide: `Analytics` = merge of every job's `JobStats`
-//! (sums keyed by job/run, so merge order does not matter).
+//! checkpointable projection; its stored form is in `codec`). Store-wide: `Analytics` =
+//! merge of every job's `JobStats` (sums keyed by job/run, so merge order does not matter).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,7 +10,7 @@ use crate::ids::*;
 use crate::models::AgentCli;
 use crate::period::{HourBucket, Period, UtcOffset};
 use crate::source::{AgentWhat, Observation, SourceFamily, TokenUsage};
-use crate::views::{Checkpoint, Projection};
+use crate::views::Projection;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
@@ -27,7 +27,7 @@ pub struct Counters {
     pub review_findings: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct RunStats {
     pub cli: Option<AgentCli>,
     pub models: BTreeSet<ModelId>,
@@ -36,7 +36,7 @@ pub struct RunStats {
     pub tools: BTreeMap<HourBucket, BTreeMap<ToolName, u64>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct JobStats {
     pub job: Option<JobId>,
     pub runs: BTreeMap<RunId, RunStats>,
@@ -44,7 +44,7 @@ pub struct JobStats {
     /// Claude Code repeats a message's usage in every record of it, growing while it
     /// streams, so a later value replaces the earlier one (in the first hour, so a total
     /// never moves between hours).
-    usage: BTreeMap<(RunId, String), (HourBucket, TokenUsage)>,
+    pub(crate) usage: BTreeMap<(RunId, String), (HourBucket, TokenUsage)>,
 }
 
 impl Counters {
@@ -173,15 +173,6 @@ impl Projection for JobStats {
             }
             FactBody::Observed { .. } => false,
         }
-    }
-}
-
-impl Checkpoint for JobStats {
-    fn save(&self) -> Vec<u8> {
-        todo!("not implemented")
-    }
-    fn load(bytes: &[u8]) -> Option<Self> {
-        todo!("not implemented")
     }
 }
 

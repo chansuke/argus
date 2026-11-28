@@ -53,7 +53,8 @@ pub(crate) fn reads<P: Projection>(source: &SourceMeta) -> bool {
 /// Projections cheap enough to persist and expensive enough to need it (store-wide
 /// analytics over hundreds of jobs). A checkpoint is usable only if its view version,
 /// the decoder versions of every source kind it reads, and its `Applied` state (cursor
-/// <= each read log's durable length) all still hold; otherwise it is rebuilt.
+/// <= each read log's durable length) all still hold; otherwise it is rebuilt
+/// (`ledger::resume`). Implemented in `codec`, next to the other stored forms.
 pub trait Checkpoint: Projection {
     fn save(&self) -> Vec<u8>;
     fn load(bytes: &[u8]) -> Option<Self>;
