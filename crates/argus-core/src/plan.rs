@@ -3,7 +3,9 @@
 //! external tools (flags, output formats, lease commands) stays in `adapters/`.
 
 use crate::adapters;
-use crate::command::{CommandSpec, Effect, Invocation, PermissionAnswer, PlanEnv, Workdir};
+use crate::command::{
+    CommandSpec, Effect, Invocation, PermissionAnswer, PlanEnv, StartupStep, Workdir,
+};
 use crate::event::*;
 use crate::ids::ToolName;
 use crate::models::AgentCli;
@@ -58,6 +60,18 @@ pub fn permission_input(
     match cli {
         AgentCli::Claude => adapters::claude::permission_keys(tool, answer),
         AgentCli::Codex => adapters::codex::permission_keys(tool, answer),
+    }
+}
+
+/// What to press at an agent's question before its session starts, from all it has put
+/// on screen so far and how often `Press` was followed. Ask only when the screen has been
+/// still for a moment: keys sent while it is drawn are misread. Recorded and typed like
+/// any input, but as the host's.
+pub fn startup_step(cli: AgentCli, screen: &[u8], pressed: u32) -> StartupStep {
+    let screen = String::from_utf8_lossy(screen);
+    match cli {
+        AgentCli::Claude => adapters::claude::startup_step(&screen, pressed),
+        AgentCli::Codex => StartupStep::Done,
     }
 }
 

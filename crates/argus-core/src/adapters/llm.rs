@@ -87,6 +87,7 @@ pub(crate) fn headless(
                 watch: Vec::new(),
                 artifacts: false,
                 timeout: None,
+                startup: None,
             }
         }
         AgentCli::Codex => {
@@ -129,6 +130,7 @@ pub(crate) fn headless(
                 watch: Vec::new(),
                 artifacts: false,
                 timeout: None,
+                startup: None,
             }
         }
     }

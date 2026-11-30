@@ -220,11 +220,17 @@ impl Timeline {
                     format!("attempt {} started", attempt.0),
                 )
             }
-            Event::RunInput { run, bytes, .. } => item(
-                Lane::Human,
-                ItemKind::HumanInput,
-                first_line(&String::from_utf8_lossy(bytes)),
-            ),
+            Event::RunInput { bytes, .. } => {
+                let text = String::from_utf8_lossy(bytes);
+                match author {
+                    Author::Human => item(Lane::Human, ItemKind::HumanInput, first_line(&text)),
+                    _ => item(
+                        Self::author_lane(author),
+                        ItemKind::RunLifecycle,
+                        format!("pressed {text:?} at the agent's startup question"),
+                    ),
+                }
+            }
             Event::RunCancelRequested { run } => item(
                 Self::author_lane(author),
                 ItemKind::RunLifecycle,
