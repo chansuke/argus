@@ -86,7 +86,8 @@ Overview { queue: Vec<QueueEntry>, jobs: Vec<JobCard> } }
 
 vm_enum! { TaskStatus { Pending {}, InProgress {}, Blocked { reason: String }, Done { result: Option<String> }, Dropped {} } }
 
-vm_struct! { PlanRow { depth: u16, key: Option<String>, title: String, status: TaskStatus, share: f64, source: String, counted: bool } }
+vm_struct! { /// `key` is what `set_task` takes; an agent's own plan (its to-do list) has none.
+PlanRow { depth: u16, key: Option<String>, title: String, status: TaskStatus, share: f64, source: String, counted: bool } }
 
 vm_struct! { JobDetail { card: JobCard, plan: Vec<PlanRow>, worktree: String, base: String, head: Option<HeadRef> } }
 
