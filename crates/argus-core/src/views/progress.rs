@@ -20,10 +20,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
+use argus_json::Json;
+
 use crate::event::{Author, Event, RunOutcome, RunPurpose, TaskPatch, TaskState, Weight};
 use crate::fact::{Fact, FactBody};
 use crate::ids::*;
-use crate::source::{AgentWhat, Observation, PlanOp, PlanStatus, SourceFamily};
+use crate::source::{
+    AgentEvent, AgentWhat, AskedCall, Observation, PlanOp, PlanStatus, SourceFamily,
+};
 use crate::views::Projection;
 
 /// Fraction done in `[0, 1]`. Display only, so `f64` is fine.
@@ -68,10 +72,17 @@ pub enum Activity {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum WaitReason {
-    /// A tool call is open and a `PermissionWait` arrived.
-    Permission { message: String },
+    /// At one or more permission prompts. `asked` is the call the prompt on screen is
+    /// about. It is `None` when argus cannot tell: the agent did not say, or several
+    /// prompts wait and any of them may be the one on screen.
+    Permission {
+        asked: Option<AskedCall>,
+        prompts: u32,
+    },
     /// The turn ended (an answer, a question, or done).
     TurnEnded,
+    /// The human stopped the turn; the agent waits to be told what to do instead.
+    Interrupted,
 }
 
 impl Activity {
@@ -86,6 +97,95 @@ impl Activity {
             Activity::Exited { at, .. } => *at,
         }
     }
+}
+
+/// The permission prompts one agent waits at, oldest first.
+///
+/// A prompt is reported by a hook, and answered when its call's result is in the
+/// transcript. The two arrive in any order, so a record counts only if it was written
+/// after the prompt appeared, and a hook has no call id, so only an equal name and input
+/// tie a result to a prompt. Nothing here guesses: a prompt that is dropped too early
+/// could leave another one named that is not on screen, and the human would approve a
+/// command they did not read. One kept too long only takes the Allow button away.
+#[derive(Default, Debug)]
+struct Prompts {
+    waiting: Vec<(UnixMillis, Option<AskedCall>)>,
+    /// Calls without a result yet, to know what a result is of.
+    calls: BTreeMap<ToolCallId, AskedCall>,
+}
+
+impl Prompts {
+    fn observe(&mut self, at: UnixMillis, sidechain: bool, what: &AgentWhat) {
+        match what {
+            // An agent that says only that it asks may mean a prompt already known.
+            AgentWhat::PermissionWait { asked } => {
+                if asked.is_some() || self.waiting.is_empty() {
+                    self.waiting.push((at, asked.clone()));
+                }
+            }
+            AgentWhat::ToolCall {
+                call,
+                name,
+                input_json,
+                ..
+            } => {
+                let asked = AskedCall {
+                    name: name.clone(),
+                    input_json: input_json.clone(),
+                };
+                self.calls.insert(call.clone(), asked);
+            }
+            AgentWhat::ToolResult { call, .. } => {
+                if let Some(done) = self.calls.remove(call)
+                    && let Some(i) = self.waiting.iter().position(|(since, asked)| {
+                        *since <= at && asked.as_ref().is_some_and(|a| same_call(a, &done))
+                    })
+                {
+                    self.waiting.remove(i);
+                }
+            }
+            // A subagent's turn can end while another call of the agent still asks.
+            AgentWhat::TurnEnded { .. } | AgentWhat::Interrupted | AgentWhat::Prompt { .. }
+                if !sidechain =>
+            {
+                self.waiting.retain(|(since, _)| *since > at);
+            }
+            _ => {}
+        }
+    }
+
+    fn activity(&self) -> Option<Activity> {
+        let (since, first) = self.waiting.first()?;
+        Some(Activity::AwaitingHuman {
+            since: *since,
+            why: WaitReason::Permission {
+                asked: first.clone().filter(|_| self.waiting.len() == 1),
+                prompts: u32::try_from(self.waiting.len()).unwrap_or(u32::MAX),
+            },
+        })
+    }
+}
+
+/// Whether two calls are of the same tool with the same input, whatever the order of the
+/// input's fields. Input that is not JSON must be equal as text.
+fn same_call(a: &AskedCall, b: &AskedCall) -> bool {
+    fn same(a: &Json, b: &Json) -> bool {
+        match (a, b) {
+            (Json::Obj(x), Json::Obj(y)) => {
+                x.len() == y.len()
+                    && x.iter()
+                        .all(|(k, v)| y.iter().any(|(l, w)| k == l && same(v, w)))
+            }
+            (Json::Arr(x), Json::Arr(y)) => {
+                x.len() == y.len() && x.iter().zip(y).all(|(v, w)| same(v, w))
+            }
+            _ => a == b,
+        }
+    }
+    let parse = |c: &AskedCall| argus_json::parse(c.input_json.as_bytes());
+    a.name == b.name
+        && (a.input_json == b.input_json
+            || matches!((parse(a), parse(b)), (Ok(x), Ok(y)) if same(&x, &y)))
 }
 
 #[derive(Debug)]
@@ -117,6 +217,7 @@ pub struct Progress {
     tasks: BTreeMap<TaskKey, TaskNode>,
     observed: BTreeMap<RunId, ObservedPlan>,
     activity: BTreeMap<RunId, Activity>,
+    prompts: BTreeMap<RunId, Prompts>,
     calls_since_plan_change: BTreeMap<RunId, u32>,
     /// Interactive agent runs. Only these have activity: an imported transcript is history.
     agents: BTreeSet<RunId>,
@@ -286,11 +387,13 @@ impl Progress {
                 false
             }
             Event::RunStarted { run, .. } if self.agents.contains(run) => {
+                self.prompts.remove(run);
                 self.activity.insert(*run, Activity::Starting { since: at });
                 true
             }
             Event::RunFinished { run, outcome, .. } if self.agents.contains(run) => {
                 let ok = matches!(outcome, RunOutcome::Exited { code: 0 });
+                self.prompts.remove(run);
                 self.activity.insert(*run, Activity::Exited { at, ok });
                 true
             }
@@ -298,8 +401,8 @@ impl Progress {
         }
     }
 
-    fn observed(&mut self, fact: &Fact<'_>, run: RunId, what: &AgentWhat) -> bool {
-        let at = fact.at;
+    fn observed(&mut self, fact: &Fact<'_>, run: RunId, event: &AgentEvent) -> bool {
+        let (at, what) = (fact.at, &event.what);
         if let AgentWhat::Plan(op) = what {
             let plan = self.observed.entry(run).or_default();
             match op {
@@ -339,6 +442,9 @@ impl Progress {
         {
             return matches!(what, AgentWhat::ToolCall { .. });
         }
+        let prompts = self.prompts.entry(run).or_default();
+        prompts.observe(at, event.sidechain, what);
+        let waiting = prompts.activity();
         let next = match what {
             AgentWhat::ToolCall { name, .. } => Activity::Tool {
                 name: name.clone(),
@@ -353,30 +459,35 @@ impl Progress {
                 since: at,
                 why: WaitReason::TurnEnded,
             },
-            AgentWhat::PermissionWait { message } => Activity::AwaitingHuman {
+            AgentWhat::Interrupted if event.sidechain => return false,
+            AgentWhat::Interrupted => Activity::AwaitingHuman {
                 since: at,
-                why: WaitReason::Permission {
-                    message: message.clone(),
-                },
+                why: WaitReason::Interrupted,
+            },
+            AgentWhat::PermissionWait { .. } => match &waiting {
+                Some(waiting) => waiting.clone(),
+                None => return false,
             },
             AgentWhat::Usage { .. } | AgentWhat::Other { .. } | AgentWhat::Plan(_) => {
                 return false;
             }
         };
-        self.activity.insert(run, next);
+        // Whatever else the agent does meanwhile, it needs the human first.
+        self.activity.insert(run, waiting.unwrap_or(next));
         true
     }
     pub fn activities(&self) -> impl Iterator<Item = (&RunId, &Activity)> {
         self.activity.iter()
     }
-    /// When the permission prompt `run` waits at appeared; `None` when it waits at none.
-    /// It names the prompt, so an answer can say which one it is for.
-    pub fn permission_since(&self, run: &RunId) -> Option<UnixMillis> {
+    /// The permission prompt `run` waits at: when it appeared, which names it so an
+    /// answer can say which one it is for, and the call it asks about
+    /// (`WaitReason::Permission`). `None` when it waits at none.
+    pub fn permission(&self, run: &RunId) -> Option<(UnixMillis, Option<&AskedCall>)> {
         match self.activity.get(run)? {
             Activity::AwaitingHuman {
                 since,
-                why: WaitReason::Permission { .. },
-            } => Some(*since),
+                why: WaitReason::Permission { asked, .. },
+            } => Some((*since, asked.as_ref())),
             _ => None,
         }
     }
@@ -387,7 +498,7 @@ impl Progress {
 
 impl Projection for Progress {
     const NAME: &'static str = "progress";
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
     const READS: &'static [SourceFamily] = &[SourceFamily::AgentSession, SourceFamily::AgentHook];
     fn apply(&mut self, fact: &Fact<'_>) -> bool {
         match &fact.body {
@@ -396,7 +507,7 @@ impl Projection for Progress {
                 source,
                 obs: Observation::Agent(event),
                 ..
-            } => self.observed(fact, source.run, &event.what),
+            } => self.observed(fact, source.run, event),
             FactBody::Observed { .. } => false,
         }
     }

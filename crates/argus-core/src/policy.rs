@@ -124,7 +124,7 @@ pub fn decide(views: &JobViews, cfg: &PolicyConfig, now: UnixMillis) -> Vec<Even
                     && matches!(
                         a,
                         Activity::AwaitingHuman {
-                            why: WaitReason::TurnEnded,
+                            why: WaitReason::TurnEnded | WaitReason::Interrupted,
                             ..
                         }
                     )

@@ -111,7 +111,10 @@ fn toml_str(s: &str) -> String {
 }
 
 /// An agent run has no terminal to answer a prompt in.
-pub(crate) fn permission_keys(_answer: PermissionAnswer) -> Option<Vec<u8>> {
+pub(crate) fn permission_keys(
+    _tool: Option<&ToolName>,
+    _answer: PermissionAnswer,
+) -> Option<Vec<u8>> {
     None
 }
 

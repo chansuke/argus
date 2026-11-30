@@ -64,7 +64,8 @@ pub enum Attention {
     AwaitingDecision {
         since: UnixMillis,
     },
-    /// The turn ended with nothing new to review (the agent may have asked a question).
+    /// The turn ended with nothing new to review (the agent may have asked a question), or
+    /// the human stopped it.
     AgentWaiting {
         since: UnixMillis,
         run: RunId,
@@ -116,7 +117,8 @@ impl JobViews {
     ///   `ChecksFailing` (one each, from the earliest verdict)
     /// - a delivery run that was abandoned or failed to start -> `DeliveryFailed`
     /// - `AwaitingDecision { since: head.at }`
-    /// - an agent at its prompt, and no head waiting for a decision -> `AgentWaiting`
+    /// - an agent that was interrupted, or is at its prompt with no head waiting for a
+    ///   decision -> `AgentWaiting`
     /// - a running agent with no activity for [`STALL_AFTER_MS`] that is not waiting on
     ///   the human -> `Stalled`
     /// - the latest agent run (not a delivery) exited non-zero, failed to start, or was
@@ -187,15 +189,18 @@ impl JobViews {
                     run: *run,
                 }),
                 Activity::AwaitingHuman {
-                    since,
                     why: WaitReason::TurnEnded,
-                } if state != JobState::AwaitingDecision => {
-                    attention.push(Attention::AgentWaiting {
-                        since: *since,
-                        run: *run,
-                    })
-                }
-                Activity::AwaitingHuman { .. } => {}
+                    ..
+                } if state == JobState::AwaitingDecision => {}
+                // At its prompt; after an interruption there is no finished work in a
+                // head to look at instead.
+                Activity::AwaitingHuman {
+                    since,
+                    why: WaitReason::TurnEnded | WaitReason::Interrupted,
+                } => attention.push(Attention::AgentWaiting {
+                    since: *since,
+                    run: *run,
+                }),
                 other if live(run) && now.0 - other.since().0 > STALL_AFTER_MS => {
                     attention.push(Attention::Stalled {
                         since: other.since(),

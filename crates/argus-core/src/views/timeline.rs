@@ -348,7 +348,9 @@ impl Timeline {
                     (ItemKind::Reply, first_line(text))
                 }
                 // Shown by progress (`Activity`), not as moments of their own.
-                AgentWhat::PermissionWait { .. } | AgentWhat::TurnEnded { .. } => return false,
+                AgentWhat::PermissionWait { .. }
+                | AgentWhat::Interrupted
+                | AgentWhat::TurnEnded { .. } => return false,
                 AgentWhat::Usage { .. } | AgentWhat::Other { .. } => return false,
             },
             Observation::Lean(m) if m.severity == LeanSeverity::Error => (

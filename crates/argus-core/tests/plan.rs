@@ -66,6 +66,11 @@ fn snapshot_workdir(spec: &CommandSpec) -> (GitOid, GitOid) {
 }
 
 /// The argus MCP server (`argus mcp`), as Claude Code takes it (`--mcp-config`).
+/// The hooks that report a permission prompt. Claude reads a decision from a
+/// `PermissionRequest` hook's output, so the command must never write any, and it must
+/// succeed whatever happens to argus.
+const CLAUDE_HOOKS: &str = r#"{"hooks":{"PermissionRequest":[{"hooks":[{"type":"command","command":"'/bin/argus' hook >/dev/null 2>&1 || :","timeout":10}]}],"Notification":[{"matcher":"permission_prompt","hooks":[{"type":"command","command":"'/bin/argus' hook >/dev/null 2>&1 || :","timeout":10}]}]}}"#;
+
 const CLAUDE_MCP: &str = r#"{"mcpServers":{"argus":{"command":"/bin/argus","args":["mcp"]}}}"#;
 
 /// The same server as codex `-c` overrides: it gets the run's identity from the agent's
@@ -93,6 +98,8 @@ fn a_claude_agent_runs_interactively_under_its_run_id() {
     assert_eq!(
         args(&spec),
         vec![
+            "--settings",
+            CLAUDE_HOOKS,
             "--mcp-config",
             CLAUDE_MCP,
             "--allowedTools",
@@ -248,6 +255,72 @@ fn the_mcp_config_quotes_any_path_to_argus() {
     );
 }
 
+/// Runs the hook as Claude does (`sh -c`, the payload on stdin) with an `argus` at an
+/// awkward path that prints a decision, reads nothing, or is missing.
+#[test]
+fn a_permission_hook_never_decides_whatever_argus_does() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    let dir = std::env::temp_dir().join(format!("argus it's a $HOME hook {}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut env = env();
+    env.tools.argus = dir.join("argus");
+    let Invocation::Process(spec) = plan(&agent("go", None), &env) else {
+        panic!()
+    };
+    let at = spec.args.iter().position(|a| a == "--settings").unwrap();
+    let settings = argus_json::parse(spec.args[at + 1].as_bytes()).unwrap();
+    let command = |event: &str| -> String {
+        let first = |v: &argus_json::Json| match v {
+            argus_json::Json::Arr(items) => items[0].clone(),
+            other => panic!("{other:?}"),
+        };
+        let group = first(settings.get("hooks").unwrap().get(event).unwrap());
+        let hook = first(group.get("hooks").unwrap());
+        hook.get("command").unwrap().as_str().unwrap().to_owned()
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runs the generated shell command the way Claude Code does"
+    )]
+    let run = |command: &str| {
+        let mut child = Command::new("sh")
+            .args(["-c", command])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A hook that reads nothing closes the pipe early.
+        let _ = child.stdin.take().unwrap().write_all(b"{\"a\":1}");
+        child.wait_with_output().unwrap()
+    };
+    let seen = dir.join("seen");
+    let scripts = [
+        format!(
+            "#!/bin/sh\n[ \"$1\" = hook ] && cat > '{}'\necho '{{\"hookSpecificOutput\":1}}'\necho no >&2\nexit 2\n",
+            seen.display().to_string().replace('\'', "'\\''")
+        ),
+        "#!/bin/sh\nexit 1\n".to_owned(),
+    ];
+    for script in &scripts {
+        std::fs::write(&env.tools.argus, script).unwrap();
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&env.tools.argus, mode).unwrap();
+        for event in ["PermissionRequest", "Notification"] {
+            let out = run(&command(event));
+            assert!(out.status.success(), "{event}: {out:?}");
+            assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+        }
+    }
+    assert_eq!(std::fs::read(&seen).unwrap(), b"{\"a\":1}");
+    std::fs::remove_file(&env.tools.argus).unwrap();
+    let out = run(&command("PermissionRequest"));
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn feedback_resumes_a_copy_of_the_earlier_session_under_the_new_run_id() {
     let prev = RunId(Id128(7));
@@ -258,6 +331,8 @@ fn feedback_resumes_a_copy_of_the_earlier_session_under_the_new_run_id() {
             "--resume",
             prev.0.to_string().as_str(),
             "--fork-session",
+            "--settings",
+            CLAUDE_HOOKS,
             "--mcp-config",
             CLAUDE_MCP,
             "--allowedTools",

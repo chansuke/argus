@@ -5,6 +5,7 @@
 use crate::adapters;
 use crate::command::{CommandSpec, Effect, Invocation, PermissionAnswer, PlanEnv, Workdir};
 use crate::event::*;
+use crate::ids::ToolName;
 use crate::models::AgentCli;
 
 /// The lease protocol steps of each provider; the adapter owns the commands.
@@ -47,11 +48,16 @@ impl LeaseProvider {
 
 /// The keystrokes that answer an agent's permission prompt. They are sent as an ordinary
 /// `RunInput`, so the raw log shows exactly what was typed. The adapter owns the keys;
-/// `None` when the agent's prompt has no key for that answer.
-pub fn permission_input(cli: AgentCli, answer: PermissionAnswer) -> Option<Vec<u8>> {
+/// `None` when the agent's prompt has no key for that answer. `tool` is the tool the
+/// prompt on screen is about, `None` when argus cannot tell.
+pub fn permission_input(
+    cli: AgentCli,
+    tool: Option<&ToolName>,
+    answer: PermissionAnswer,
+) -> Option<Vec<u8>> {
     match cli {
-        AgentCli::Claude => adapters::claude::permission_keys(answer),
-        AgentCli::Codex => adapters::codex::permission_keys(answer),
+        AgentCli::Claude => adapters::claude::permission_keys(tool, answer),
+        AgentCli::Codex => adapters::codex::permission_keys(tool, answer),
     }
 }
 

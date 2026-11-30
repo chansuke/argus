@@ -7,7 +7,7 @@ use argus_core::event::{Author, Event, RunOutcome, RunPurpose, TaskPatch, TaskSt
 use argus_core::ids::{Attempt, Id128, RunId, TaskKey, ToolName, UnixMillis};
 use argus_core::models::AgentCli;
 use argus_core::period::{BucketWidth, Window};
-use argus_core::source::{AgentWhat, Observation, PlanOp, PlanStatus, TokenUsage};
+use argus_core::source::{AgentWhat, AskedCall, Observation, PlanOp, PlanStatus, TokenUsage};
 use argus_core::views::progress::{Activity, PlanNode, Progress, WaitReason};
 use argus_core::views::runs::{Due, MAX_ATTEMPTS, Runs};
 use argus_core::views::timeline::{ItemKind, Lane, Timeline};
@@ -542,7 +542,7 @@ fn activity_follows_the_agents_own_stream() {
         )]
     );
     let wait = AgentWhat::PermissionWait {
-        message: "Claude needs your permission to use Bash".into(),
+        asked: Some(asked("Bash", "{}")),
     };
     feed.agent(&mut p, &hook(run(1)), T0 + 3, wait);
     assert_eq!(
@@ -550,7 +550,8 @@ fn activity_follows_the_agents_own_stream() {
         Activity::AwaitingHuman {
             since: UnixMillis(T0 + 3),
             why: WaitReason::Permission {
-                message: "Claude needs your permission to use Bash".into()
+                asked: Some(asked("Bash", "{}")),
+                prompts: 1
             }
         }
     );
@@ -593,6 +594,204 @@ fn activity_follows_the_agents_own_stream() {
     // The tailer may flush the transcript's last lines after the process exits.
     feed.agent(&mut p, &src, T0 + 9, reply("late"));
     assert_eq!(now(&p)[0].1, exited);
+}
+
+fn asked(name: &str, input_json: &str) -> AskedCall {
+    AskedCall {
+        name: ToolName(name.into()),
+        input_json: input_json.into(),
+    }
+}
+
+/// A running agent whose transcript and hooks arrive in any order.
+struct Asking {
+    p: Progress,
+    feed: Feed,
+}
+
+impl Asking {
+    fn new() -> Self {
+        let mut a = Asking {
+            p: Progress::default(),
+            feed: Feed::default(),
+        };
+        a.feed
+            .authored(&mut a.p, T0, Author::Human, agent_requested(1));
+        a.feed.authored(&mut a.p, T0, Author::Host, started(1));
+        a
+    }
+    fn ask(&mut self, at: i64, asked: Option<AskedCall>) {
+        let wait = AgentWhat::PermissionWait { asked };
+        self.feed.agent(&mut self.p, &hook(run(1)), T0 + at, wait);
+    }
+    fn says(&mut self, at: i64, what: AgentWhat) {
+        self.feed
+            .agent(&mut self.p, &transcript(run(1)), T0 + at, what);
+    }
+    fn calls(&mut self, at: i64, id: &str, name: &str, input: &str) {
+        let what = AgentWhat::ToolCall {
+            call: argus_core::ids::ToolCallId(id.into()),
+            name: ToolName(name.into()),
+            input_json: input.into(),
+            touches: Vec::new(),
+        };
+        self.says(at, what);
+    }
+    /// When the oldest prompt appeared, what the one on screen asks, and how many wait.
+    fn waits(&self) -> Option<(i64, Option<String>, u32)> {
+        match self.p.activities().next().unwrap().1 {
+            Activity::AwaitingHuman {
+                since,
+                why: WaitReason::Permission { asked, prompts },
+            } => {
+                let asked = asked.as_ref().map(|a| a.input_json.clone());
+                Some((since.0 - T0, asked, *prompts))
+            }
+            _ => None,
+        }
+    }
+}
+
+const A: &str = r#"{"command":"a"}"#;
+const B: &str = r#"{"command":"b"}"#;
+
+/// Claude's hook reports a prompt before its transcript has the call (seen on 2.1.329),
+/// so records written before the prompt still arrive after it.
+#[test]
+fn a_permission_prompt_outlasts_records_that_arrive_late() {
+    let mut a = Asking::new();
+    a.ask(10, Some(asked("Bash", A)));
+    let waiting = Some((10, Some(A.to_owned()), 1));
+    a.says(8, reply("I will run it"));
+    a.calls(9, "t1", "Bash", A);
+    assert_eq!(a.waits(), waiting);
+    // Parts of the same answer, or another call that needs no permission.
+    a.calls(11, "t2", "Read", "{}");
+    a.says(12, result("t2", false));
+    assert_eq!(a.waits(), waiting);
+    // A turn that ended earlier did not end this prompt.
+    let ended = || AgentWhat::TurnEnded { stop_reason: None };
+    a.says(5, ended());
+    assert_eq!(a.waits(), waiting);
+
+    a.says(20, result("t1", false));
+    assert_eq!(a.waits(), None, "its own result means it was answered");
+    assert!(matches!(
+        a.p.activities().next().unwrap().1,
+        Activity::Thinking { since } if *since == UnixMillis(T0 + 20)
+    ));
+}
+
+#[test]
+fn an_earlier_run_of_the_same_command_does_not_answer_a_new_prompt() {
+    let mut a = Asking::new();
+    a.calls(1, "t1", "Bash", A);
+    a.ask(10, Some(asked("Bash", A)));
+    a.says(9, result("t1", false));
+    a.calls(10, "t2", "Bash", A);
+    assert_eq!(a.waits(), Some((10, Some(A.to_owned()), 1)));
+    a.says(11, result("t2", true));
+    assert_eq!(a.waits(), None);
+}
+
+/// With two prompts waiting, argus cannot know which one is on screen: naming a command
+/// could make the human approve the other one.
+#[test]
+fn several_permission_prompts_name_no_call_until_one_is_left() {
+    let mut a = Asking::new();
+    a.calls(1, "ta", "Bash", A);
+    a.calls(2, "tb", "Bash", B);
+    a.ask(10, Some(asked("Bash", A)));
+    a.ask(11, Some(asked("Bash", B)));
+    assert_eq!(a.waits(), Some((10, None, 2)));
+    assert_eq!(a.p.permission(&run(1)), Some((UnixMillis(T0 + 10), None)));
+    a.says(12, result("ta", false));
+    assert_eq!(a.waits(), Some((11, Some(B.to_owned()), 1)));
+    assert_eq!(
+        a.p.permission(&run(1)),
+        Some((UnixMillis(T0 + 11), Some(&asked("Bash", B))))
+    );
+}
+
+/// Only an equal call answers a prompt. A guess could leave the wrong one named.
+#[test]
+fn a_result_of_a_different_call_answers_no_prompt() {
+    let mut a = Asking::new();
+    a.calls(1, "t1", "Bash", r#"{"command":"a","timeout":5}"#);
+    a.ask(10, Some(asked("Bash", A)));
+    a.says(11, result("t1", false));
+    a.says(11, result("unknown", false));
+    // The same input, but for another tool.
+    a.calls(11, "t2", "Monitor", A);
+    a.says(11, result("t2", false));
+    assert_eq!(a.waits(), Some((10, Some(A.to_owned()), 1)));
+    a.says(12, AgentWhat::TurnEnded { stop_reason: None });
+    assert_eq!(a.waits(), None, "no prompt is left when the turn is over");
+}
+
+#[test]
+fn the_order_of_input_fields_does_not_matter() {
+    let mut a = Asking::new();
+    a.calls(1, "t1", "Bash", r#"{"x":{"c":1,"d":[1,2]},"y":2}"#);
+    a.ask(10, Some(asked("Bash", r#"{"y":2,"x":{"d":[1,2],"c":1}}"#)));
+    a.says(11, result("t1", false));
+    assert_eq!(a.waits(), None);
+}
+
+/// `Notification` comes about six seconds after the prompt and says nothing about it. It
+/// matters only for a prompt argus was told nothing else about.
+#[test]
+fn a_notification_neither_renames_nor_renumbers_a_known_prompt() {
+    let mut a = Asking::new();
+    a.ask(10, Some(asked("Bash", A)));
+    a.ask(16, None);
+    assert_eq!(a.waits(), Some((10, Some(A.to_owned()), 1)));
+
+    let mut a = Asking::new();
+    a.calls(1, "t1", "Bash", A);
+    a.ask(16, None);
+    a.ask(17, None);
+    assert_eq!(a.waits(), Some((16, None, 1)));
+    a.says(18, result("t1", false));
+    assert_eq!(a.waits(), Some((16, None, 1)), "any call may be running");
+    a.ask(19, Some(asked("Bash", B)));
+    assert_eq!(a.waits(), Some((16, None, 2)));
+    a.says(20, AgentWhat::Interrupted);
+    assert_eq!(a.waits(), None);
+}
+
+#[test]
+fn a_subagents_end_leaves_the_prompt_and_a_stopped_turn_waits_for_the_human() {
+    let mut a = Asking::new();
+    a.ask(10, Some(asked("Bash", A)));
+    let src = transcript(run(1));
+    for (at, what) in [
+        (11, AgentWhat::TurnEnded { stop_reason: None }),
+        (12, AgentWhat::Interrupted),
+        (13, prompt("do a part of it")),
+    ] {
+        a.feed
+            .record(&mut a.p, &src, T0 + at, "side", None, true, what);
+        assert_eq!(a.waits(), Some((10, Some(A.to_owned()), 1)), "{at}");
+    }
+    a.says(20, AgentWhat::Interrupted);
+    assert_eq!(
+        a.p.activities().next().unwrap().1,
+        &Activity::AwaitingHuman {
+            since: UnixMillis(T0 + 20),
+            why: WaitReason::Interrupted
+        }
+    );
+    assert_eq!(a.p.permission(&run(1)), None);
+
+    // An attempt that ended asks for nothing, and neither does the next one.
+    a.ask(30, Some(asked("Bash", A)));
+    a.feed
+        .authored(&mut a.p, T0 + 31, Author::Host, finished(1, 0));
+    assert_eq!(a.waits(), None);
+    a.feed.authored(&mut a.p, T0 + 32, Author::Host, started(1));
+    a.says(33, reply("again"));
+    assert_eq!(a.waits(), None);
 }
 
 #[test]
@@ -1139,9 +1338,18 @@ fn stats_count_per_run_and_hour_and_never_double_count_usage() {
     feed.agent(&mut s, &src, T0 + 7, result("t1", true));
     feed.agent(&mut s, &src, T0 + 3_600_000, call("t2", "Bash"));
     let wait = AgentWhat::PermissionWait {
-        message: "needs permission".into(),
+        asked: Some(asked("Bash", "{}")),
     };
     feed.agent(&mut s, &hook(run(1)), T0 + 3_600_001, wait);
+    // The same prompt again, as `Notification` reports it, and keys argus pressed itself.
+    let again = AgentWhat::PermissionWait { asked: None };
+    feed.agent(&mut s, &hook(run(1)), T0 + 3_600_001, again);
+    let pressed = Event::RunInput {
+        input: argus_core::ids::InputId(Id128(9)),
+        run: run(1),
+        bytes: b"\r".to_vec(),
+    };
+    feed.authored(&mut s, T0 + 3_600_001, Author::Host, pressed);
     let input = Event::RunInput {
         input: argus_core::ids::InputId(Id128(1)),
         run: run(1),

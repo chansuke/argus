@@ -17,7 +17,7 @@ export type Activity =
   | { kind: "Thinking"; since_ms: number; }
   | { kind: "Writing"; since_ms: number; }
   | { kind: "Tool"; name: string; since_ms: number; fact: string; }
-  | { kind: "AwaitingHuman"; since_ms: number; permission: string | null; }
+  | { kind: "AwaitingHuman"; since_ms: number; wait: Wait; }
   | { kind: "Exited"; at_ms: number; ok: boolean; };
 
 export interface AgendaItem {
@@ -603,6 +603,11 @@ export interface TimelineQuery {
 }
 
 export type Verdict = "Approve" | "RequestChanges" | "Abandon";
+
+export type Wait =
+  | { kind: "Permission"; tool: string | null; input: string | null; prompts: number; can_allow: boolean; }
+  | { kind: "TurnEnded"; }
+  | { kind: "Interrupted"; };
 
 export const OPS = {
   overview: { kind: "subscribe", access: "Human" },

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::event::{Event, RunPurpose};
+use crate::event::{Author, Event, RunPurpose};
 use crate::fact::{Fact, FactBody};
 use crate::ids::*;
 use crate::models::AgentCli;
@@ -104,7 +104,7 @@ impl JobStats {
 
 impl Projection for JobStats {
     const NAME: &'static str = "stats";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     /// Hooks carry permission waits, which count as intervention load.
     const READS: &'static [SourceFamily] = &[SourceFamily::AgentSession, SourceFamily::AgentHook];
     /// Repeated records never arrive (`ledger::Applied`); repeated usage inside one message
@@ -112,7 +112,7 @@ impl Projection for JobStats {
     fn apply(&mut self, fact: &Fact<'_>) -> bool {
         let hour = HourBucket::of(fact.at);
         match &fact.body {
-            FactBody::Authored { event, .. } => match event {
+            FactBody::Authored { author, event } => match event {
                 Event::JobOpened(info) => {
                     self.job = Some(info.job);
                     true
@@ -126,7 +126,8 @@ impl Projection for JobStats {
                     stats.models.extend(launch.model.clone());
                     true
                 }
-                Event::RunInput { run, .. } => {
+                // Keys the host pressed itself (a startup question) are no one's work.
+                Event::RunInput { run, .. } if matches!(author, Author::Human) => {
                     self.counters(*run, hour).human_inputs += 1;
                     true
                 }
@@ -163,7 +164,10 @@ impl Projection for JobStats {
                     AgentWhat::ToolResult { is_error: true, .. } => {
                         self.counters(run, hour).tool_errors += 1
                     }
-                    AgentWhat::PermissionWait { .. } => self.counters(run, hour).human_inputs += 1,
+                    // A prompt is reported twice; only the first report has its call.
+                    AgentWhat::PermissionWait { asked: Some(_) } => {
+                        self.counters(run, hour).human_inputs += 1
+                    }
                     AgentWhat::Usage { message, usage } => {
                         self.usage(run, hour, message.as_ref(), usage)
                     }

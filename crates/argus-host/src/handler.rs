@@ -674,7 +674,7 @@ fn gate(g: GateState) -> Gate {
         GateState::Stale => Gate::Stale {},
     }
 }
-fn activity(a: &progress::Activity) -> Activity {
+fn activity(cli: AgentCli, a: &progress::Activity) -> Activity {
     use progress::{Activity as A, WaitReason};
     match a {
         A::Starting { since } => Activity::Starting { since_ms: since.0 },
@@ -687,9 +687,20 @@ fn activity(a: &progress::Activity) -> Activity {
         },
         A::AwaitingHuman { since, why } => Activity::AwaitingHuman {
             since_ms: since.0,
-            permission: match why {
-                WaitReason::Permission { message } => Some(message.clone()),
-                WaitReason::TurnEnded => None,
+            wait: match why {
+                WaitReason::Permission { asked, prompts } => Wait::Permission {
+                    tool: asked.as_ref().map(|a| a.name.0.clone()),
+                    input: asked.as_ref().map(|a| a.input_json.clone()),
+                    prompts: *prompts,
+                    can_allow: argus_core::plan::permission_input(
+                        cli,
+                        asked.as_ref().map(|a| &a.name),
+                        argus_core::command::PermissionAnswer::Allow,
+                    )
+                    .is_some(),
+                },
+                WaitReason::TurnEnded => Wait::TurnEnded {},
+                WaitReason::Interrupted => Wait::Interrupted {},
             },
         },
         A::Exited { at, ok } => Activity::Exited {
@@ -892,7 +903,7 @@ fn summarize(ledger: &JobLedger, now: UnixMillis) -> Option<JobSummary> {
                 run: run.0.to_string(),
                 agent: agent_wire(launch.cli),
                 model: launch.model.as_ref().map(|m| m.0.clone()),
-                activity: activity(a),
+                activity: activity(launch.cli, a),
                 calls_since_plan_change: staleness.get(run).copied().unwrap_or(0),
             })
         })
@@ -1532,7 +1543,11 @@ impl Handler for ApiHandler<'_> {
                 RunPurpose::Agent(launch) => Some(launch.cli),
                 _ => None,
             });
-            (cli, l.views().progress().permission_since(&run))
+            let waiting = l.views().progress().permission(&run);
+            (
+                cli,
+                waiting.map(|(at, asked)| (at, asked.map(|a| a.name.clone()))),
+            )
         });
         let cli = cli
             .ok_or_else(|| ApiError::NotFound {
@@ -1548,15 +1563,20 @@ impl Handler for ApiHandler<'_> {
             }
             argus_api::vm::PermissionAnswer::Deny => argus_core::command::PermissionAnswer::Deny,
         };
+        let tool = match waiting {
+            Some((at, tool)) if at == UnixMillis(input.since_ms) => tool,
+            _ => {
+                return Err(ApiError::Rejected {
+                    what: "the agent no longer waits at this permission prompt".into(),
+                });
+            }
+        };
         let bytes =
-            argus_core::plan::permission_input(cli, answer).ok_or_else(|| ApiError::Rejected {
-                what: format!("{answer:?} has no key in this agent's permission prompt"),
+            argus_core::plan::permission_input(cli, tool.as_ref(), answer).ok_or_else(|| {
+                ApiError::Rejected {
+                    what: format!("argus has no safe key for {answer:?} at this prompt"),
+                }
             })?;
-        if waiting != Some(UnixMillis(input.since_ms)) {
-            return Err(ApiError::Rejected {
-                what: "the agent no longer waits at this permission prompt".into(),
-            });
-        }
         // One input per prompt, whatever the answer: the first one stands.
         let prompt = format!("{}:{}", run.0, input.since_ms);
         let event = Event::RunInput {
@@ -2056,18 +2076,54 @@ mod tests {
         let id = argus_core::ids::JobId(argus_core::ids::Id128::parse(&claude).unwrap());
         let handle = host.inner.jobs.lock().unwrap()[&id].0.clone();
         // A permission prompt, and when it appeared: what a screen would send back.
-        let ask = || {
-            let body = r#"{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash"}"#;
+        let ask = |tool: &str, command: &str| {
+            let body = format!(
+                r#"{{"hook_event_name":"PermissionRequest","tool_name":"{tool}","tool_input":{{"command":"{command}"}}}}"#
+            );
             let input = Json::Obj(vec![("body".into(), Json::str(body))]);
             host.call(&caller, "hook", &input).unwrap();
             handle
                 .read(&mut Vec::new(), move |l| {
-                    l.views().progress().permission_since(&run)
+                    l.views().progress().permission(&run).map(|p| p.0)
                 })
                 .expect("the agent waits for a permission")
                 .0
         };
-        let first = ask();
+        // What the screens show of the prompt.
+        let shown = || {
+            let overview = call(&host, &Caller::Local, "overview", "{}").unwrap();
+            let Json::Arr(jobs) = get(&overview, "jobs") else {
+                panic!()
+            };
+            let card = jobs.iter().find(|j| text(j, &["job"]) == claude).unwrap();
+            let Json::Arr(agents) = get(card, "agents") else {
+                panic!()
+            };
+            argus_json::write(get(get(&agents[0], "activity"), "wait"))
+        };
+        // The agent's transcript says the human stopped it, so no prompt is left.
+        let interrupted = |uuid: &str| {
+            use std::io::Write;
+            let dir = root.join("data/home/.claude/projects/w");
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(format!("{}.jsonl", run.0)))
+                .unwrap();
+            let line = format!(
+                r#"{{"type":"user","uuid":"{uuid}","timestamp":"2100-01-01T00:00:00.000Z","message":{{"role":"user","content":[{{"type":"text","text":"[Request interrupted by user for tool use]"}}]}}}}"#
+            );
+            writeln!(log, "{line}").unwrap();
+            until(&host, &claude, move |l| {
+                l.views().progress().permission(&run).is_none()
+            });
+        };
+        let first = ask("Bash", "git push --force");
+        assert_eq!(
+            shown(),
+            r#"{"kind":"Permission","tool":"Bash","input":"{\"command\":\"git push --force\"}","prompts":1,"can_allow":true}"#
+        );
         assert!(rejected(answer(&claude, first - 1, "Allow")));
         assert!(rejected(answer(&claude, first, "AllowAlways")));
         assert!(rejected(answer(&codex, first, "Allow")));
@@ -2084,14 +2140,21 @@ mod tests {
             );
         }
 
-        let mut second = ask();
-        while second == first {
-            second = ask();
-        }
+        interrupted("i-1");
+        assert_eq!(shown(), r#"{"kind":"Interrupted"}"#);
+        let second = ask("AskUserQuestion", "which?");
+        assert_ne!(second, first);
         assert!(
             rejected(answer(&claude, first, "Allow")),
             "an old screen must not answer the next prompt"
         );
+        // 1 may be any answer in this menu, so it is not offered or typed; Escape is safe.
+        assert!(
+            shown().ends_with(r#""prompts":1,"can_allow":false}"#),
+            "{}",
+            shown()
+        );
+        assert!(rejected(answer(&claude, second, "Allow")));
         assert_eq!(
             duplicate(answer(&claude, second, "Deny")),
             Some(Json::Bool(false))
@@ -2103,6 +2166,16 @@ mod tests {
             call(&host, &Caller::Local, "answer_permission", &unknown_run),
             Err(ApiError::NotFound { .. })
         ));
+
+        // Two prompts: the one on screen may be either, so neither can be allowed.
+        interrupted("i-2");
+        let third = ask("Bash", "ls");
+        assert_eq!(ask("Bash", "rm -rf build"), third);
+        assert_eq!(
+            shown(),
+            r#"{"kind":"Permission","tool":null,"input":null,"prompts":2,"can_allow":false}"#
+        );
+        assert!(rejected(answer(&claude, third, "Allow")));
 
         let typed: Vec<String> = handle.read(&mut Vec::new(), |l| {
             l.views()
