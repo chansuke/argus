@@ -4,26 +4,19 @@ import {
   age,
   agentName,
   gateLabel,
-  lastToolCall,
   percent,
   stateLabel,
   taskLabel,
   type AgentNow,
-  type Attention,
   type JobDetail as Detail,
   type PermissionAnswer,
   type PlanRow,
   type TaskStatus,
 } from "@argus/client";
-import { useCommand, useNow, useQuery, useSubscription } from "@argus/client/react";
+import { useCommand, useNow, usePermissionCall, useSubscription, type PermissionAsk } from "@argus/client/react";
 import { useApi } from "../api";
 import { ConfirmButton, ErrorNote, Field, JobPage, Loaded, RawLink, Status } from "../parts";
 import { href } from "../route";
-
-type Permission = Extract<Attention, { kind: "AwaitingPermission" }>;
-
-/** How far back the tool call behind a permission prompt is looked for. */
-const LOOK_BACK_MS = 10 * 60_000;
 
 export function JobDetail({ job }: { job: string }) {
   const live = useSubscription(useApi().job, { job });
@@ -58,7 +51,7 @@ function Body({ detail }: { detail: Detail }) {
         )}
       </header>
       {card.attention
-        .filter((a): a is Permission => a.kind === "AwaitingPermission")
+        .filter((a): a is PermissionAsk => a.kind === "AwaitingPermission")
         .map((a) => (
           <PermissionPanel key={`${a.run}:${String(a.since_ms)}`} job={card.job} ask={a} agent={card.agents.find((n) => n.run === a.run)} now={now} />
         ))}
@@ -94,12 +87,11 @@ function Body({ detail }: { detail: Detail }) {
   );
 }
 
-function PermissionPanel({ job, ask, agent, now }: { job: string; ask: Permission; agent: AgentNow | undefined; now: number }) {
+function PermissionPanel({ job, ask, agent, now }: { job: string; ask: PermissionAsk; agent: AgentNow | undefined; now: number }) {
   const api = useApi();
   const command = useCommand();
   const [sent, setSent] = useState(false);
-  const { live } = useQuery(api.timeline, { job, from_ms: ask.since_ms - LOOK_BACK_MS, to_ms: ask.since_ms + 1, bucket: null });
-  const call = live.kind === "ready" ? lastToolCall(live.value.items, ask.run, ask.since_ms) : undefined;
+  const call = usePermissionCall(api, job, ask);
   const answer = async (answer: PermissionAnswer) => {
     const ack = await command.run([ask, answer], () => api.answer_permission({ job, run: ask.run, since_ms: ask.since_ms, answer }));
     if (ack !== undefined) setSent(true);
@@ -110,17 +102,23 @@ function PermissionPanel({ job, ask, agent, now }: { job: string; ask: Permissio
         {agent === undefined ? "The agent" : agentName(agent)} needs permission · {age(ask.since_ms, now)}
       </h2>
       {agent?.activity.kind === "AwaitingHuman" && <p>{agent.activity.permission}</p>}
-      {call !== undefined ? (
-        <div className="stack tight">
-          <span className="soft small">Last recorded tool call. Check that it is the one being asked about.</span>
-          <span className="mono">{call.title}</span>
-          <RawLink job={job} fact={call.fact}>
-            See the full call in the raw log
-          </RawLink>
-        </div>
-      ) : (
-        live.kind !== "loading" && <p className="soft">argus has no record of the call. Check the agent&apos;s terminal before you allow it.</p>
-      )}
+      <Loaded live={call}>
+        {(found) =>
+          found === null ? (
+            <p className="soft">argus has no record of the call. Check the agent&apos;s terminal before you allow it.</p>
+          ) : (
+            <div className="stack tight">
+              <span className="soft small">Last recorded tool call: {found.title}. Check that it is the one being asked about.</span>
+              <pre className="code call" aria-label="Recorded tool call">
+                {found.record}
+              </pre>
+              <RawLink job={job} fact={found.fact}>
+                See it in the raw log
+              </RawLink>
+            </div>
+          )
+        }
+      </Loaded>
       {sent ? (
         <p role="status">Your answer was sent to the agent&apos;s terminal. If the prompt is still there, answer it in the terminal.</p>
       ) : (

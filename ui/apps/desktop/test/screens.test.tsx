@@ -57,14 +57,16 @@ describe("Job", () => {
     const host = fakeHost();
     const lane = { kind: "Agent", run: "r" } as const;
     host.answer("timeline", () => ({
-      items: [{ fact: "src:3.0", lane, kind: "ToolCall", title: "Bash: git push --force", at_ms: 600, end_ms: null, ok: null }],
+      items: [{ fact: "src:3.0", lane, kind: "ToolCall", title: "Bash", at_ms: 600, end_ms: null, ok: null }],
       buckets: [],
     }));
+    host.answer("raw", () => ({ records: [{ text: '{"input":{"command":"git push --force"}}' }], next: null }));
     host.answer("answer_permission", ACK);
     host.push("job", asking(700));
     const user = show(host, { screen: "job", job });
-    expect(await screen.findByText("Bash: git push --force")).toBeTruthy();
-    expect(screen.getByRole("link", { name: /full call/ }).getAttribute("href")).toBe("#/jobs/j1/raw/fact/src%3A3.0");
+    expect((await screen.findByLabelText("Recorded tool call")).textContent).toContain('"command": "git push --force"');
+    expect(host.inputs("raw")).toEqual([{ job, source: null, around_fact: "src:3.0", limit: 1 }]);
+    expect(screen.getByRole("link", { name: /in the raw log/ }).getAttribute("href")).toBe("#/jobs/j1/raw/fact/src%3A3.0");
     expect(screen.getByRole("textbox", { name: "Answer the permission prompt first" }).hasAttribute("disabled")).toBe(true);
 
     await user.click(button("Allow once"));

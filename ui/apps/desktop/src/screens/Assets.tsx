@@ -21,8 +21,8 @@ const grouped = (n: string) => n.replace(/\B(?=(\d{3})+$)/g, ",");
 
 export function Assets() {
   const api = useApi();
-  const [typed, setTyped] = useState("last-7d");
-  const [period, setPeriod] = useState("last-7d");
+  const [typed, setTyped] = useState("this-week");
+  const [period, setPeriod] = useState("this-week");
   const [group, setGroup] = useState<GroupBy>("Model");
   const { live } = useQuery(api.stats, { period, group_by: group });
   return (

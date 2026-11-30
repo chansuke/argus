@@ -132,7 +132,7 @@ function Lanes({ rows, from, to, detail }: { rows: LaneRow[]; from: number; to: 
                     key={item.fact}
                     className={item.ok === false ? "failed" : row.lane.kind}
                     title={`${clock(item.at_ms)} ${item.title}`}
-                    style={{ left: `${String(start * 100)}%`, width: `${String(width * 100)}%` }}
+                    style={{ left: `min(${String(start * 100)}%, 100% - 3px)`, width: `${String(width * 100)}%` }}
                   />
                 ))}
               </div>
@@ -157,7 +157,7 @@ function Events({ job, items }: { job: string; items: TimelineItem[] }) {
   return (
     <section aria-label="Events, newest first" className="wide panel flush scroll">
       {items.toReversed().map((item) => (
-        <div key={item.fact} className="event lines">
+        <div key={item.fact} className="event">
           <span className="mono muted">{clock(item.at_ms)}</span>
           <span className={`small ${item.ok === false ? "" : "soft"}`}>
             {KIND_TEXT[item.kind] ?? item.kind}
