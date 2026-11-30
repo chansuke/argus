@@ -14,14 +14,14 @@ export interface Transport {
   subscribe(op: string, input: unknown, onValue: (value: unknown) => void, onError?: (error: unknown) => void): () => void;
   /** URL for an evidence blob: `argus-blob://` on desktop, `<host>/blob/...` on the phone
    * (which must send its token as `Authorization: Bearer`). */
-  blobUrl(job: string, blob: string): string;
+  blobUrl: (job: string, blob: string) => string;
 }
 
 export type Client = ArgusApi & { blobUrl: Transport["blobUrl"] };
 
 /** Builds the typed API from the generated OPS table; nothing is written per op. */
 export function createClient(t: Transport): Client {
-  const api: Record<string, unknown> = { blobUrl: t.blobUrl.bind(t) };
+  const api: Record<string, unknown> = { blobUrl: t.blobUrl };
   for (const [op, meta] of Object.entries(OPS)) {
     api[op] =
       meta.kind === "subscribe"

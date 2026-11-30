@@ -636,35 +636,35 @@ export const OPS = {
   dismiss_candidate: { kind: "command", access: "Human" },
 } as const;
 
-/** One method per op. Subscriptions return an unsubscribe function. */
+/** One function per op (none uses `this`). Subscriptions return an unsubscribe function. */
 export interface ArgusApi {
-  overview(input: Empty, onValue: (value: Overview) => void, onError?: (error: unknown) => void): () => void;
-  job(input: JobRef, onValue: (value: JobPulse) => void, onError?: (error: unknown) => void): () => void;
-  timeline(input: TimelineQuery): Promise<TimelinePage>;
-  raw(input: RawQuery): Promise<RawPage>;
-  review(input: JobRef, onValue: (value: ReviewScreen) => void, onError?: (error: unknown) => void): () => void;
-  presets(input: Empty): Promise<Presets>;
-  request_review(input: RequestReview): Promise<RunRefs>;
-  request_check(input: RequestCheck): Promise<RunRef>;
-  open_thread(input: OpenThread): Promise<Ack>;
-  reply(input: Reply): Promise<Ack>;
-  resolve(input: Resolve): Promise<Ack>;
-  promote_finding(input: PromoteFinding): Promise<Ack>;
-  dismiss_finding(input: DismissFinding): Promise<Ack>;
-  preview_feedback(input: PreviewFeedback): Promise<FeedbackText>;
-  decide(input: Decide): Promise<Ack>;
-  merge(input: MergeJob): Promise<RunRef>;
-  start_jobs(input: StartJobs): Promise<Started>;
-  import(input: ImportTranscript): Promise<RunRef>;
-  send_input(input: SendInput): Promise<Ack>;
-  answer_permission(input: AnswerPermission): Promise<Ack>;
-  cancel_run(input: RunRef): Promise<Ack>;
-  set_task(input: SetTask): Promise<TaskSaved>;
-  hook(input: HookPayload): Promise<Ack>;
-  bookmark(input: Bookmark): Promise<Ack>;
-  stats(input: StatsQuery): Promise<StatsTable>;
-  candidates(input: Empty): Promise<Candidates>;
-  request_insights(input: RequestInsights): Promise<RunRef>;
-  accept_candidate(input: AcceptCandidate): Promise<RunRef>;
-  dismiss_candidate(input: CandidateRef): Promise<Ack>;
+  overview: (input: Empty, onValue: (value: Overview) => void, onError?: (error: unknown) => void) => () => void;
+  job: (input: JobRef, onValue: (value: JobPulse) => void, onError?: (error: unknown) => void) => () => void;
+  timeline: (input: TimelineQuery) => Promise<TimelinePage>;
+  raw: (input: RawQuery) => Promise<RawPage>;
+  review: (input: JobRef, onValue: (value: ReviewScreen) => void, onError?: (error: unknown) => void) => () => void;
+  presets: (input: Empty) => Promise<Presets>;
+  request_review: (input: RequestReview) => Promise<RunRefs>;
+  request_check: (input: RequestCheck) => Promise<RunRef>;
+  open_thread: (input: OpenThread) => Promise<Ack>;
+  reply: (input: Reply) => Promise<Ack>;
+  resolve: (input: Resolve) => Promise<Ack>;
+  promote_finding: (input: PromoteFinding) => Promise<Ack>;
+  dismiss_finding: (input: DismissFinding) => Promise<Ack>;
+  preview_feedback: (input: PreviewFeedback) => Promise<FeedbackText>;
+  decide: (input: Decide) => Promise<Ack>;
+  merge: (input: MergeJob) => Promise<RunRef>;
+  start_jobs: (input: StartJobs) => Promise<Started>;
+  import: (input: ImportTranscript) => Promise<RunRef>;
+  send_input: (input: SendInput) => Promise<Ack>;
+  answer_permission: (input: AnswerPermission) => Promise<Ack>;
+  cancel_run: (input: RunRef) => Promise<Ack>;
+  set_task: (input: SetTask) => Promise<TaskSaved>;
+  hook: (input: HookPayload) => Promise<Ack>;
+  bookmark: (input: Bookmark) => Promise<Ack>;
+  stats: (input: StatsQuery) => Promise<StatsTable>;
+  candidates: (input: Empty) => Promise<Candidates>;
+  request_insights: (input: RequestInsights) => Promise<RunRef>;
+  accept_candidate: (input: AcceptCandidate) => Promise<RunRef>;
+  dismiss_candidate: (input: CandidateRef) => Promise<Ack>;
 }
