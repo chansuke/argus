@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "The window calls argus's own three commands and nothing else. It gets no Tauri plugin or core API.",
+  "windows": ["main"],
+  "permissions": []
+}

@@ -10,3 +10,5 @@ states/
 
 # Built desktop UI
 /ui/apps/desktop/dist/
+# Written by tauri-build
+/crates/argus-app/gen/
