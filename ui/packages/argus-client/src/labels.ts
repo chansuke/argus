@@ -19,7 +19,7 @@ import type {
   Signal,
   TaskStatus,
   ThreadView,
-  TimelineItem,
+  Wait,
 } from "./gen/api";
 
 /** How much a label should stand out. Each app maps it to its own colors. */
@@ -59,7 +59,7 @@ export function attentionLabel(a: Attention): Label & { detail: string; place: P
     case "AwaitingDecision":
       return { text: "Awaiting decision", tone: "note", detail: "The head snapshot has no verdict", place: "review" };
     case "AgentWaiting":
-      return { text: "Agent waiting", tone: "note", detail: "The agent ended its turn", place: "job" };
+      return { text: "Agent waiting", tone: "note", detail: "The agent is waiting for you", place: "job" };
     case "Stalled":
       return { text: "Stalled", tone: "note", detail: "A running agent has gone quiet", place: "job" };
     case "RunFailed":
@@ -114,9 +114,21 @@ export function activityText(a: Activity, now: number): string {
     case "Tool":
       return `Tool: ${a.name} · ${age(a.since_ms, now)}`;
     case "AwaitingHuman":
-      return `${a.permission ?? "Turn ended"} · ${age(a.since_ms, now)}`;
+      return `${waitText(a.wait)} · ${age(a.since_ms, now)}`;
     case "Exited":
       return `${a.ok ? "Exited" : "Exited with an error"} · ${age(a.at_ms, now)} ago`;
+  }
+}
+
+function waitText(w: Wait): string {
+  switch (w.kind) {
+    case "Permission":
+      if (w.prompts > 1) return `Needs permission (${String(w.prompts)} prompts)`;
+      return w.tool === null ? "Needs permission" : `Needs permission: ${w.tool}`;
+    case "TurnEnded":
+      return "Turn ended";
+    case "Interrupted":
+      return "Stopped, waiting for you";
   }
 }
 
@@ -282,18 +294,32 @@ export function hunkLines(hunk: Pick<HunkView, "text" | "new_start">): DiffLine[
   });
 }
 
-/** The last tool call `run` recorded at or before `at`: what a permission prompt is
- * probably about. The prompt itself names only the tool. */
-export function lastToolCall(items: readonly TimelineItem[], run: string, at: number): TimelineItem | undefined {
-  return items.filter((i) => i.kind === "ToolCall" && i.lane.kind === "Agent" && i.lane.run === run && i.at_ms <= at).at(-1);
+/** An agent at a permission prompt. */
+export type PermissionWait = Extract<Wait, { kind: "Permission" }>;
+
+/** What `agent`'s permission prompt that appeared at `since` is about; `null` once it
+ * waits at another prompt, or at none. */
+export function permissionWait(agent: AgentNow | undefined, since: number): PermissionWait | null {
+  const now = agent?.activity;
+  return now?.kind === "AwaitingHuman" && now.since_ms === since && now.wait.kind === "Permission" ? now.wait : null;
+}
+
+/** Why this prompt can't be allowed from argus; `null` when it can. */
+export function permissionNote(w: PermissionWait): string | null {
+  if (w.can_allow) return null;
+  if (w.prompts > 1) {
+    return `${String(w.prompts)} prompts are waiting. argus can't tell which one is on the agent's screen, so none of them can be allowed here.`;
+  }
+  if (w.tool === null) return "The agent did not say what it wants to do, so it can't be allowed here.";
+  return `argus does not know a safe way to allow ${w.tool} yet.`;
 }
 
 /** What became of an answer to a permission prompt. A prompt takes one answer, so a second
  * one (another tap, another device, a retry) is acknowledged but not typed. */
 export function answeredText(ack: Ack): string {
   return ack.duplicate
-    ? "This prompt was already answered, so nothing more was typed. If it is still there, answer it in the terminal."
-    : "Your answer was sent to the agent's terminal. If the prompt is still there, answer it in the terminal.";
+    ? "This prompt was already answered, so nothing more was typed. If the agent still waits after a while, cancel the run."
+    : "Your answer was sent to the agent. If it still waits after a while, cancel the run.";
 }
 
 /** A stored record laid out to be read: all of its JSON, indented. Other text is as stored. */

@@ -1,7 +1,7 @@
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Attention, CheckCard, Verdict } from "@argus/client";
+import type { Attention, CheckCard, PermissionWait, Verdict } from "@argus/client";
 import { App } from "../src/App";
 import { href, type Route } from "../src/route";
 import { ACK, fakeHost, overview, pulse, review, type FakeHost } from "./fake";
@@ -39,7 +39,14 @@ describe("Glance", () => {
 });
 
 describe("Job", () => {
-  const asking = (since_ms: number) =>
+  const bash: PermissionWait = {
+    kind: "Permission",
+    tool: "Bash",
+    input: '{"command":"git push --force"}',
+    prompts: 1,
+    can_allow: true,
+  };
+  const asking = (since_ms: number, wait = bash) =>
     pulse({
       attention: [{ kind: "AwaitingPermission", since_ms, run: "r" }],
       agents: [
@@ -47,26 +54,19 @@ describe("Job", () => {
           run: "r",
           agent: "Claude",
           model: "opus",
-          activity: { kind: "AwaitingHuman", since_ms, permission: "Claude needs your permission to use Bash" },
+          activity: { kind: "AwaitingHuman", since_ms, wait },
           calls_since_plan_change: 0,
         },
       ],
     });
 
-  it("answers the prompt on screen, shows what it may be about, and keeps typing away from it", async () => {
+  it("shows the call the prompt asks about, answers that prompt, and keeps typing away from it", async () => {
     const host = fakeHost();
-    const lane = { kind: "Agent", run: "r" } as const;
-    host.answer("timeline", () => ({
-      items: [{ fact: "src:3.0", lane, kind: "ToolCall", title: "Bash", at_ms: 600, end_ms: null, ok: null }],
-      buckets: [],
-    }));
-    host.answer("raw", () => ({ records: [{ text: '{"input":{"command":"git push --force"}}' }], next: null }));
     host.answer("answer_permission", ACK);
     host.push("job", asking(700));
     const user = show(host, { screen: "job", job });
-    expect((await screen.findByLabelText("Recorded tool call")).textContent).toContain('"command": "git push --force"');
-    expect(host.inputs("raw")).toEqual([{ job, source: null, around_fact: "src:3.0", limit: 1 }]);
-    expect(screen.getByRole("link", { name: /in the raw log/ }).getAttribute("href")).toBe("#/jobs/j1/raw/fact/src%3A3.0");
+    expect(screen.getByRole("heading", { name: /wants to use Bash/ })).toBeTruthy();
+    expect(screen.getByLabelText("What it asks to do").textContent).toBe('{\n  "command": "git push --force"\n}');
     expect(screen.getByRole("textbox", { name: "Answer the permission prompt first" }).hasAttribute("disabled")).toBe(true);
 
     await user.click(button("Allow once"));
@@ -83,7 +83,6 @@ describe("Job", () => {
 
   it("does not say it sent an answer when the prompt already had one", async () => {
     const host = fakeHost();
-    host.answer("timeline", () => ({ items: [], buckets: [] }));
     host.answer("answer_permission", () => ({ duplicate: true }));
     host.push("job", asking(700));
     const user = show(host, { screen: "job", job });
@@ -93,12 +92,30 @@ describe("Job", () => {
     expect(status.textContent).not.toContain("was sent");
   });
 
-  it("says so when it has no record of the call", async () => {
+  it("offers no Allow where argus can't be sure, but always a way out", async () => {
     const host = fakeHost();
-    host.answer("timeline", () => ({ items: [], buckets: [] }));
+    host.answer("answer_permission", ACK);
     host.push("job", asking(700));
+    const user = show(host, { screen: "job", job });
+    expect(button("Allow once")).toBeTruthy();
+    // A second prompt arrives: the first one may no longer be the one on screen.
+    act(() => {
+      host.push("job", asking(700, { ...bash, tool: null, input: null, prompts: 2, can_allow: false }));
+    });
+    expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+    expect(screen.queryByLabelText("What it asks to do")).toBeNull();
+    expect(screen.getByText(/2 prompts are waiting/)).toBeTruthy();
+    await user.click(button("Deny"));
+    expect(host.inputs("answer_permission")).toEqual([{ job, run: "r", since_ms: 700, answer: "Deny" }]);
+  });
+
+  it("lets the human say what to do after stopping the agent", () => {
+    const host = fakeHost();
+    const activity = { kind: "AwaitingHuman", since_ms: 1, wait: { kind: "Interrupted" } } as const;
+    host.push("job", pulse({ agents: [{ run: "r", agent: "Claude", model: null, activity, calls_since_plan_change: 0 }] }));
     show(host, { screen: "job", job });
-    expect(await screen.findByText(/no record of the call/)).toBeTruthy();
+    expect(screen.getByText(/waiting for you/)).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Send to the terminal" }).hasAttribute("disabled")).toBe(false);
   });
 
   it("asks before it cancels a run", async () => {

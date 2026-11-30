@@ -1,8 +1,8 @@
 import { useState, type ReactNode } from "react";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { View } from "react-native";
-import { age, agentName, answeredText, type Ack, type JobCard, type PermissionAnswer } from "@argus/client";
-import { useCommand, useNow, usePermissionCall, useSubscription, type PermissionAsk } from "@argus/client/react";
+import { age, agentName, answeredText, permissionNote, permissionWait, readable, type Ack, type JobCard, type PermissionAnswer } from "@argus/client";
+import { useCommand, useNow, useSubscription, type PermissionAsk } from "@argus/client/react";
 import { ConnectionNote } from "../../../src/ConnectionNote";
 import { Body, Button, Code, ErrorNote, Loaded, Note, Panel, Screen, styles } from "../../../src/parts";
 import { useSession } from "../../../src/session";
@@ -39,8 +39,9 @@ function Prompt({ card, ask }: { card: JobCard; ask: PermissionAsk }) {
   const now = useNow();
   const command = useCommand();
   const [sent, setSent] = useState<Ack | null>(null);
-  const call = usePermissionCall(api, card.job, ask);
   const agent = card.agents.find((a) => a.run === ask.run);
+  const wait = permissionWait(agent, ask.since_ms);
+  const note = wait === null ? null : permissionNote(wait);
   // The screen is about one prompt. Once the agent has moved on, it takes no answer.
   const waiting = card.attention.some((a) => a.kind === "AwaitingPermission" && a.run === ask.run && a.since_ms === ask.since_ms);
   const answer = async (answer: PermissionAnswer) => {
@@ -53,7 +54,7 @@ function Prompt({ card, ask }: { card: JobCard; ask: PermissionAsk }) {
         <ErrorNote error={command.error} />
         <View style={styles.row}>
           <Button text="Deny" disabled={command.busy} onPress={() => void answer("Deny")} />
-          <Button main text="Allow once" disabled={command.busy} onPress={() => void answer("Allow")} />
+          {wait?.can_allow === true && <Button main text="Allow once" disabled={command.busy} onPress={() => void answer("Allow")} />}
         </View>
       </>
     ) : undefined;
@@ -71,20 +72,10 @@ function Prompt({ card, ask }: { card: JobCard; ask: PermissionAsk }) {
       {!waiting && sent === null && <Body>The agent no longer waits at this prompt. Nothing was sent.</Body>}
       {waiting && sent === null && (
         <>
-          {agent?.activity.kind === "AwaitingHuman" && agent.activity.permission !== null && <Body strong>{agent.activity.permission}</Body>}
-          <Loaded live={call}>
-            {(found) =>
-              found === null ? (
-                <Body tone="bad">argus has no record of the call. Check the agent&apos;s terminal before you allow it.</Body>
-              ) : (
-                <>
-                  <Note>Last recorded tool call: {found.title}. Check that it is the one being asked about.</Note>
-                  <Code label="Recorded tool call">{found.record}</Code>
-                </>
-              )
-            }
-          </Loaded>
-          <Note>To always allow this, answer in Claude&apos;s terminal. argus can&apos;t send that answer yet.</Note>
+          {wait?.tool != null && <Body strong>It wants to use {wait.tool}</Body>}
+          {wait?.input != null && <Code label="What it asks to do">{readable(wait.input)}</Code>}
+          {note !== null && <Body tone="note">{note}</Body>}
+          <Note>Deny stops the agent. It then waits for you to say what to do instead.</Note>
         </>
       )}
     </Home>

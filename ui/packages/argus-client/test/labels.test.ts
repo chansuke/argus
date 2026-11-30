@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  activityText,
   age,
   errorText,
   gateLabel,
   hunkLines,
   laneRows,
-  lastToolCall,
   modelName,
   openItems,
+  permissionNote,
+  permissionWait,
   parseModel,
   percent,
   provenanceLink,
@@ -17,8 +19,10 @@ import {
   threadLabel,
   toApiError,
   verdictLabel,
+  type AgentNow,
   type Headline,
   type Lane,
+  type PermissionWait,
   type ThreadView,
   type TimelineItem,
 } from "../src/index";
@@ -132,17 +136,23 @@ describe("labels", () => {
     ]);
   });
 
-  it("finds the last tool call of that run before the prompt", () => {
-    const mine: Lane = { kind: "Agent", run: "r" };
-    const items = [
-      item("a", mine, 1),
-      item("b", mine, 5),
-      item("reply", mine, 6, { kind: "Reply" }),
-      item("other", { kind: "Agent", run: "x" }, 7),
-      item("late", mine, 9),
-    ];
-    expect(lastToolCall(items, "r", 8)?.fact).toBe("b");
-    expect(lastToolCall(items, "none", 8)).toBeUndefined();
+  it("says why a prompt can't be allowed, and only then", () => {
+    const one: PermissionWait = { kind: "Permission", tool: "Bash", input: "{}", prompts: 1, can_allow: true };
+    expect(permissionNote(one)).toBeNull();
+    expect(permissionNote({ ...one, tool: "Edit", can_allow: false })).toContain("Edit");
+    expect(permissionNote({ ...one, tool: null, input: null, can_allow: false })).toContain("did not say");
+    expect(permissionNote({ ...one, tool: null, input: null, prompts: 2, can_allow: false })).toContain("2 prompts");
+  });
+
+  it("takes a prompt's details only from the same prompt", () => {
+    const wait: PermissionWait = { kind: "Permission", tool: "Bash", input: "{}", prompts: 1, can_allow: true };
+    const agent: AgentNow = { run: "r", agent: "Claude", model: null, activity: { kind: "AwaitingHuman", since_ms: 7, wait }, calls_since_plan_change: 0 };
+    expect(permissionWait(agent, 7)).toEqual(wait);
+    expect(permissionWait(agent, 6)).toBeNull();
+    expect(permissionWait(undefined, 7)).toBeNull();
+    const activity = { kind: "AwaitingHuman", since_ms: 7, wait: { kind: "Interrupted" } } as const;
+    expect(permissionWait({ ...agent, activity }, 7)).toBeNull();
+    expect(activityText(activity, 7)).toContain("waiting for you");
   });
 
   it("lays out a whole record and leaves other text alone", () => {
