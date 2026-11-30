@@ -296,7 +296,7 @@ fn a_permission_prompt_is_the_most_urgent_thing() {
     job.agent(1);
     job.transcript(1, &[tool_call("a1", T)]);
     job.snapshot(10, oid('1'));
-    let hook = r#"{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash"}"#;
+    let hook = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"tools/gate"}}"#;
     job.feed(
         1,
         SourceKind::ClaudeHook,
@@ -337,6 +337,58 @@ fn an_agent_at_its_prompt_waits_unless_a_head_needs_a_decision() {
     assert_eq!(
         g.attention,
         vec![Attention::AwaitingDecision { since: head_at }]
+    );
+}
+
+/// The transcript records of a permission the human denied (Claude Code 2.1.329).
+fn denied(at: i64) -> Vec<String> {
+    let user = |uuid: &str, content: &str| {
+        format!(
+            r#"{{"type":"user","uuid":"{uuid}","timestamp":"{}","message":{{"role":"user","content":[{content}]}}}}"#,
+            stamp_of(at)
+        )
+    };
+    vec![
+        user(
+            "d1",
+            r#"{"type":"tool_result","tool_use_id":"t-a1","is_error":true,"content":"The tool use was rejected"}"#,
+        ),
+        user(
+            "d2",
+            r#"{"type":"text","text":"[Request interrupted by user for tool use]"}"#,
+        ),
+    ]
+}
+
+/// After a denied permission Claude waits to be told what to do instead. It looked like
+/// it was thinking, and then stalled.
+#[test]
+fn an_interrupted_agent_waits_for_the_human_even_next_to_a_head_to_decide() {
+    let mut job = Job::open();
+    job.agent(1);
+    job.transcript(1, &[tool_call("a1", T)]);
+    job.snapshot(10, oid('1'));
+    job.transcript(1, &denied(T + 1000));
+    let g = job.glance(T + STALL_AFTER_MS * 2);
+    assert!(matches!(
+        &g.now[0].1,
+        Activity::AwaitingHuman { since, why: WaitReason::Interrupted } if since.0 == T + 1000
+    ));
+    assert!(
+        matches!(
+            g.attention.as_slice(),
+            [Attention::AwaitingDecision { .. }, Attention::AgentWaiting { run: r, .. }] if *r == run(1)
+        ),
+        "{:?}",
+        g.attention
+    );
+    assert!(
+        job.ledger
+            .views()
+            .transcript()
+            .latest_turn_end(&run(1))
+            .is_none(),
+        "half-done work is not a snapshot to review"
     );
 }
 
@@ -577,7 +629,7 @@ fn a_finished_job_needs_the_human_only_for_a_permission_prompt() {
         // The card still tells what the checks found.
         assert_eq!(g.checks, GateState::Red { open: 2 });
 
-        let hook = r#"{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash"}"#;
+        let hook = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"tools/gate"}}"#;
         job.feed(
             2,
             SourceKind::ClaudeHook,
@@ -1615,7 +1667,7 @@ fn the_overview_queue_puts_the_most_urgent_first_across_jobs() {
     let mut asking = Job::open();
     asking.agent(1);
     asking.transcript(1, &[tool_call("a1", T)]);
-    let hook = r#"{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash"}"#;
+    let hook = r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"tools/gate"}}"#;
     asking.feed(
         1,
         SourceKind::ClaudeHook,

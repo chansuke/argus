@@ -9,11 +9,11 @@ use crate::command::{CommandSpec, PermissionAnswer, PlanEnv, WatchSpec, Workdir}
 use crate::event::AgentLaunch;
 use crate::ids::{ModelId, RecordKey, ToolCallId, ToolName, UnixMillis};
 use crate::source::{
-    AgentEvent, AgentWhat, Decoded, FileTouch, Observation, PlanItem, PlanOp, PlanStatus,
-    SourceKind, TokenUsage, TouchHow,
+    AgentEvent, AgentWhat, AskedCall, Decoded, FileTouch, Observation, PlanItem, PlanOp,
+    PlanStatus, SourceKind, TokenUsage, TouchHow,
 };
 
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// `claude --session-id <run-uuid> [--model m] <prompt>` under a PTY in the job worktree,
 /// or, to deliver feedback (`launch.resume`), `claude --resume <earlier-run-uuid>
@@ -49,6 +49,8 @@ pub(crate) fn launch(launch: &AgentLaunch, env: &PlanEnv) -> CommandSpec {
         ]);
     }
     args.extend([
+        "--settings".to_owned(),
+        hook_settings(env),
         "--mcp-config".to_owned(),
         mcp_config(env),
         "--allowedTools".to_owned(),
@@ -83,6 +85,35 @@ pub(crate) fn launch(launch: &AgentLaunch, env: &PlanEnv) -> CommandSpec {
     }
 }
 
+/// Settings for this session only, added to the user's own: hooks that report a
+/// permission prompt through `argus hook` (`decode_hook`).
+///
+/// They report and never decide. Claude takes a decision from what a `PermissionRequest`
+/// hook prints, so the command prints nothing, and it succeeds even when argus cannot be
+/// reached. `timeout` (seconds) keeps a stuck host from holding the agent up.
+fn hook_settings(env: &PlanEnv) -> String {
+    let argus = env.tools.argus.to_string_lossy().replace('\'', r"'\''");
+    let field = |k: &str, v: Json| (k.to_owned(), v);
+    let hook = Json::Obj(vec![
+        field("type", Json::str("command")),
+        field(
+            "command",
+            Json::str(format!("'{argus}' hook >/dev/null 2>&1 || :")),
+        ),
+        field("timeout", Json::Num(argus_json::Number::from_u64(10))),
+    ]);
+    let hooks = || field("hooks", Json::Arr(vec![hook.clone()]));
+    let group = |fields| Json::Arr(vec![Json::Obj(fields)]);
+    let notification = vec![field("matcher", Json::str("permission_prompt")), hooks()];
+    argus_json::write(&Json::Obj(vec![field(
+        "hooks",
+        Json::Obj(vec![
+            field("PermissionRequest", group(vec![hooks()])),
+            field("Notification", group(notification)),
+        ]),
+    )]))
+}
+
 /// `{"mcpServers":{"argus":{"command":<tools.argus>,"args":["mcp"]}}}`.
 fn mcp_config(env: &PlanEnv) -> String {
     let server = Json::Obj(vec![
@@ -105,9 +136,19 @@ fn mcp_config(env: &PlanEnv) -> String {
 /// Enter. "Yes" was 1 in both. "No" moves (3 for a write, 4 for a shell command), but
 /// Escape denies the same way. Option 2 means a different thing per tool (allow a directory, switch to
 /// accept-edits), never "this kind of call", so `AllowAlways` has no key.
-pub(crate) fn permission_keys(answer: PermissionAnswer) -> Option<Vec<u8>> {
+///
+/// Real runs (2.1.329, 2026-11-30) confirmed both keys for `Bash` through argus. A menu
+/// of another tool may mean something else by 1 (the first answer to a question, a plan
+/// approved with more rights), so Allow has a key only for the tools whose menu was seen.
+/// Escape allows nothing in any menu.
+pub(crate) fn permission_keys(
+    tool: Option<&ToolName>,
+    answer: PermissionAnswer,
+) -> Option<Vec<u8>> {
     match answer {
-        PermissionAnswer::Allow => Some(b"1".to_vec()),
+        PermissionAnswer::Allow => {
+            matches!(tool?.0.as_str(), "Bash" | "Write").then(|| b"1".to_vec())
+        }
         PermissionAnswer::Deny => Some(b"\x1b".to_vec()),
         PermissionAnswer::AllowAlways => None,
     }
@@ -120,7 +161,7 @@ pub(crate) fn permission_keys(answer: PermissionAnswer) -> Option<Vec<u8>> {
 /// - `assistant`: one observation per `message.content[]` block (`thinking`, `text`,
 ///   `tool_use`, plus a `Plan` op after `TodoWrite`/`TaskUpdate` calls), then `Usage`
 ///   keyed by `message.id`, then `TurnEnded` for any stop reason but `tool_use`.
-/// - `user`: string content -> Prompt; blocks -> Prompt / ToolResult / Other; a
+/// - `user`: string content -> Prompt; blocks -> Prompt / Interrupted / ToolResult / Other; a
 ///   `toolUseResult.task` (TaskCreate) -> Plan(Upsert{Pending}).
 /// - Record types argus knows and does not model -> `Other { tag }`; any other type ->
 ///   `Unrecognized`, which the raw view shows (bump VERSION once modeled).
@@ -140,10 +181,12 @@ pub(crate) fn decode_stream_json(bytes: &[u8]) -> Decoded {
     })
 }
 
-/// Hook payload (`Notification`, `Stop`, `PreToolUse`, ...) forwarded by `argus hook`.
+/// Hook payload forwarded by `argus hook` (`hook_settings` sets it up).
 ///
-/// Unverified: `Notification` also fires for "waiting for your input", so only a message
-/// that mentions permission is read as `PermissionWait`. Confirm per version.
+/// `PermissionRequest` comes as the prompt appears and has the call, without its id. A
+/// `Notification` of type `permission_prompt` comes about six seconds later and says only
+/// that Claude asks; for a sandboxed command's network request it is the only one
+/// (https://code.claude.com/docs/en/hooks.md, and real runs of 2.1.329).
 pub(crate) fn decode_hook(bytes: &[u8]) -> Decoded {
     let v = match argus_json::parse(bytes) {
         Ok(v) => v,
@@ -152,15 +195,21 @@ pub(crate) fn decode_hook(bytes: &[u8]) -> Decoded {
     let Some(name) = str_at(&v, "hook_event_name") else {
         return unrecognized("hook payload without hook_event_name".into());
     };
-    let message = str_at(&v, "message").unwrap_or_default();
-    let what = if name == "Notification" && message.contains("permission") {
-        AgentWhat::PermissionWait {
-            message: message.to_owned(),
+    let what = match name {
+        "PermissionRequest" => AgentWhat::PermissionWait {
+            asked: str_at(&v, "tool_name").map(|tool| AskedCall {
+                name: ToolName(tool.to_owned()),
+                input_json: argus_json::write(
+                    v.get("tool_input").unwrap_or(&Json::Obj(Vec::new())),
+                ),
+            }),
+        },
+        "Notification" if str_at(&v, "notification_type") == Some("permission_prompt") => {
+            AgentWhat::PermissionWait { asked: None }
         }
-    } else {
-        AgentWhat::Other {
+        _ => AgentWhat::Other {
             tag: format!("hook:{name}"),
-        }
+        },
     };
     Decoded::one(Observation::Agent(AgentEvent {
         record: None,
@@ -312,6 +361,13 @@ fn assistant(v: &Json) -> Vec<AgentWhat> {
     out
 }
 
+/// What Claude Code writes as a text block of a `user` record when the human stops it
+/// (Escape, or a denied permission).
+const INTERRUPTED: &[&str] = &[
+    "[Request interrupted by user for tool use]",
+    "[Request interrupted by user]",
+];
+
 fn user(v: &Json) -> Vec<AgentWhat> {
     let content = v.get("message").and_then(|m| m.get("content"));
     let mut out = Vec::new();
@@ -320,6 +376,11 @@ fn user(v: &Json) -> Vec<AgentWhat> {
         _ => {
             for block in items(content) {
                 match str_at(block, "type") {
+                    Some("text")
+                        if str_at(block, "text").is_some_and(|t| INTERRUPTED.contains(&t)) =>
+                    {
+                        out.push(AgentWhat::Interrupted)
+                    }
                     Some("text") => out.push(AgentWhat::Prompt {
                         text: str_at(block, "text").unwrap_or_default().to_owned(),
                     }),
@@ -722,28 +783,73 @@ mod tests {
         );
     }
 
+    /// Payloads as Claude Code 2.1.329 sends them, with made-up values.
     #[test]
-    fn a_permission_notification_is_a_permission_wait() {
-        let hook = decode_hook(br#"{"session_id":"s","hook_event_name":"Notification","message":"Claude needs your permission to use Bash"}"#);
+    fn a_permission_request_says_which_call_it_is_about() {
+        let request = decode_hook(br#"{"session_id":"s","prompt_id":"p","permission_mode":"default","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"touch a.txt","description":"Create a file"},"permission_suggestions":[]}"#);
         assert_eq!(
-            whats(&hook),
+            whats(&request),
             vec![&AgentWhat::PermissionWait {
-                message: "Claude needs your permission to use Bash".into()
+                asked: Some(AskedCall {
+                    name: ToolName("Bash".into()),
+                    input_json: r#"{"command":"touch a.txt","description":"Create a file"}"#.into(),
+                })
             }]
         );
-        let stop =
-            decode_hook(br#"{"session_id":"s","hook_event_name":"Stop","stop_hook_active":false}"#);
+        let nameless = decode_hook(br#"{"hook_event_name":"PermissionRequest"}"#);
         assert_eq!(
-            whats(&stop),
-            vec![&AgentWhat::Other {
-                tag: "hook:Stop".into()
-            }]
+            whats(&nameless),
+            vec![&AgentWhat::PermissionWait { asked: None }]
+        );
+        let notified = decode_hook(br#"{"session_id":"s","hook_event_name":"Notification","message":"Claude needs your permission","notification_type":"permission_prompt"}"#);
+        assert_eq!(
+            whats(&notified),
+            vec![&AgentWhat::PermissionWait { asked: None }]
+        );
+        for other in [
+            r#"{"hook_event_name":"Stop","stop_hook_active":false}"#,
+            r#"{"hook_event_name":"Notification","message":"permission settings changed","notification_type":"idle_prompt"}"#,
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{}}"#,
+        ] {
+            assert!(
+                matches!(
+                    whats(&decode_hook(other.as_bytes()))[0],
+                    AgentWhat::Other { .. }
+                ),
+                "{other}"
+            );
+        }
+    }
+
+    /// The records a denied permission leaves in a 2.1.329 transcript.
+    #[test]
+    fn claudes_own_note_about_an_interruption_is_not_a_prompt() {
+        let user = |content: &str| {
+            let line = format!(
+                r#"{{"type":"user","uuid":"u","isSidechain":false,"message":{{"role":"user","content":{content}}}}}"#
+            );
+            whats(&decode_transcript(line.as_bytes()))
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        for note in [
+            "[Request interrupted by user for tool use]",
+            "[Request interrupted by user]",
+        ] {
+            let block = format!(r#"[{{"type":"text","text":"{note}"}}]"#);
+            assert_eq!(user(&block), [AgentWhat::Interrupted]);
+            // What the human types is plain text, not a block, even if it says the same.
+            let typed = AgentWhat::Prompt { text: note.into() };
+            assert_eq!(user(&format!("\"{note}\"")), [typed]);
+        }
+        let text = "[Request interrupted by user] is what it said";
+        assert_eq!(
+            user(&format!(r#"[{{"type":"text","text":"{text}"}}]"#)),
+            [AgentWhat::Prompt { text: text.into() }]
         );
     }
 
-    /// Every line of real transcripts decodes to something argus can name. Reads files
-    /// outside the repo, so it runs only on request:
-    /// `ARGUS_TRANSCRIPTS=~/.claude/projects cargo nextest run -p argus-core --run-ignored all real_`
     #[test]
     #[ignore = "reads real transcripts named by ARGUS_TRANSCRIPTS"]
     #[expect(
@@ -799,30 +905,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_notification_about_permission_is_a_permission_wait() {
-        let hook = |name: &str, message: &str| {
-            let line = format!(r#"{{"hook_event_name":"{name}","message":"{message}"}}"#);
-            whats(&decode_hook(line.as_bytes()))[0].clone()
-        };
-        assert!(matches!(
-            hook("Notification", "Claude needs your permission to use Bash"),
-            AgentWhat::PermissionWait { .. }
-        ));
-        assert_eq!(
-            hook("Notification", "Claude is waiting for your input"),
-            AgentWhat::Other {
-                tag: "hook:Notification".into()
-            }
-        );
-        assert_eq!(
-            hook("PreToolUse", "asks for permission"),
-            AgentWhat::Other {
-                tag: "hook:PreToolUse".into()
-            }
-        );
-    }
-
-    #[test]
     fn task_updates_read_every_status_the_agent_writes() {
         let update = |status: &str| {
             let line = format!(
@@ -845,14 +927,29 @@ mod tests {
 
     #[test]
     fn a_permission_prompt_is_answered_by_position_one_or_escape() {
-        assert_eq!(
-            permission_keys(PermissionAnswer::Allow),
-            Some(b"1".to_vec())
-        );
-        assert_eq!(
-            permission_keys(PermissionAnswer::Deny),
-            Some(b"\x1b".to_vec())
-        );
-        assert_eq!(permission_keys(PermissionAnswer::AllowAlways), None);
+        let keys = |tool: Option<&str>, answer| {
+            permission_keys(tool.map(|t| ToolName(t.into())).as_ref(), answer)
+        };
+        for tool in ["Bash", "Write"] {
+            let allow = keys(Some(tool), PermissionAnswer::Allow);
+            assert_eq!(allow, Some(b"1".to_vec()), "{tool}");
+        }
+        // Other menus may mean something else by 1 (a question's first answer, say), and
+        // an unnamed prompt may be any of them.
+        for tool in [
+            None,
+            Some("AskUserQuestion"),
+            Some("ExitPlanMode"),
+            Some("Edit"),
+            Some("mcp__x__Bash"),
+        ] {
+            assert_eq!(keys(tool, PermissionAnswer::Allow), None, "{tool:?}");
+        }
+        // Escape allows nothing, so the human can always get out of a prompt.
+        for tool in [None, Some("Bash"), Some("AskUserQuestion")] {
+            let deny = keys(tool, PermissionAnswer::Deny);
+            assert_eq!(deny, Some(b"\x1b".to_vec()), "{tool:?}");
+            assert_eq!(keys(tool, PermissionAnswer::AllowAlways), None);
+        }
     }
 }

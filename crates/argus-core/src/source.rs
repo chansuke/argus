@@ -396,10 +396,14 @@ pub enum AgentWhat {
         is_error: bool,
         output: String,
     },
-    /// Hook `Notification` while a tool call is open: the agent waits for permission.
+    /// The agent asks the human for permission. `asked` is the call it wants to make;
+    /// `None` when the agent said only that it asks.
     PermissionWait {
-        message: String,
+        asked: Option<AskedCall>,
     },
+    /// The human stopped the agent in the middle of its turn (a denied permission does
+    /// too). It waits to be told what to do instead; the turn did not end on its own.
+    Interrupted,
     /// Token usage of one API message, keyed by its id. Claude Code splits a message into
     /// one record per content block and repeats the usage in each, growing while the
     /// message streams; the last value for a message is its total. So this is an
@@ -422,6 +426,15 @@ pub enum AgentWhat {
     Other {
         tag: String,
     },
+}
+
+/// A tool call an agent asks permission for. It has no call id: only an equal name and
+/// input tie it to a call in the transcript.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AskedCall {
+    pub name: ToolName,
+    /// The tool's input exactly as the agent sent it.
+    pub input_json: String,
 }
 
 /// One file an agent's tool call edits. `path` is as the agent wrote it (usually

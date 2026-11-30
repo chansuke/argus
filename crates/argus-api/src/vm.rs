@@ -49,12 +49,21 @@ ModelPick { agent: Agent, model: String, effort: Option<Effort> } }
 
 vm_enum! { Gate { NotConfigured {}, Pending {}, Green {}, Red { open: u32 }, Stale {} } }
 
-vm_enum! { /// What an agent is doing right now. `permission`: the prompt text when it
-    /// waits for a permission; `null` when its turn ended.
+vm_enum! { /// Why an agent waits for the human. `Permission`: `tool` and `input` (the JSON the
+    /// agent sent) are the call the prompt on screen asks about. Both are `null` when argus
+    /// cannot tell, as when several `prompts` wait. `can_allow`: whether `Allow` has a key
+    /// there (`AnswerPermission`); `Deny` always has one. `Interrupted`: the human stopped
+    /// it, and it waits to be told what to do instead.
+    Wait {
+        Permission { tool: Option<String>, input: Option<String>, prompts: u32, can_allow: bool },
+        TurnEnded {}, Interrupted {},
+} }
+
+vm_enum! { /// What an agent is doing right now.
     Activity {
         Starting { since_ms: i64 }, Thinking { since_ms: i64 }, Writing { since_ms: i64 },
         Tool { name: String, since_ms: i64, fact: String },
-        AwaitingHuman { since_ms: i64, permission: Option<String> },
+        AwaitingHuman { since_ms: i64, wait: Wait },
         Exited { at_ms: i64, ok: bool },
 } }
 
