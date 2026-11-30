@@ -163,7 +163,7 @@ function Start() {
         </span>
       </fieldset>
       <Submit
-        note="Each agent gets its own job and worktree. Agent runs may be billed."
+        note="Each agent gets its own job and worktree. If Claude asks whether you trust the repository, argus says yes, and Claude remembers it. Agent runs may be billed."
         text={rows.length === 1 ? "Start 1 job" : `Start ${String(rows.length)} jobs`}
         disabled={command.busy || missing}
       />
