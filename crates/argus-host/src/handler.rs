@@ -789,10 +789,10 @@ fn plan_rows(node: &progress::PlanNode<'_>, depth: u16, out: &mut Vec<PlanRow>) 
         progress::PlanNode::Observed {
             run, plan, counted, ..
         } => {
-            for (key, (title, status)) in &plan.items {
+            for (title, status) in plan.items.values() {
                 out.push(PlanRow {
                     depth,
-                    key: Some(key.clone()),
+                    key: None,
                     title: title.clone(),
                     status: plan_status(*status),
                     share: if *status == PlanStatus::Completed {
@@ -2119,6 +2119,32 @@ mod tests {
         });
         assert_eq!(typed, ["1", "\u{1b}"]);
         host.shutdown();
+    }
+
+    #[test]
+    fn only_plan_rows_that_set_task_can_change_have_a_key() {
+        use super::{PlanStatus, plan_rows, progress};
+        use argus_core::ids::RunId;
+        let run = RunId(argus_core::ids::Id128(1));
+        let item = ("write the test".to_owned(), PlanStatus::InProgress);
+        let plan = progress::ObservedPlan {
+            items: [("00000".to_owned(), item)].into(),
+            changed_at: None,
+        };
+        let node = progress::PlanNode::Observed {
+            run: &run,
+            plan: &plan,
+            share: progress::Share::new(0.0),
+            counted: true,
+        };
+        let mut rows = Vec::new();
+        plan_rows(&node, 0, &mut rows);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "write the test");
+        assert_eq!(
+            rows[0].key, None,
+            "the agent's own plan is not argus's to edit"
+        );
     }
 
     #[test]
