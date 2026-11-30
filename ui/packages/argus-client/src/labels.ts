@@ -11,6 +11,7 @@ import type {
   AgentNow,
   ApiError,
   Headline,
+  HunkView,
   Provenance,
   ReviewRunState,
   Severity,
@@ -263,17 +264,21 @@ export function openItems(h: Headline): string[] {
 export interface DiffLine {
   kind: "add" | "remove" | "context";
   text: string;
+  /** Its line in the new file; `null` for a removed line or git's `\\ No newline` note. */
+  line: number | null;
 }
 
 /** A hunk's lines, without the `@@` header its text starts with. */
-export function diffLines(text: string): DiffLine[] {
-  const lines = text.split("\n");
+export function hunkLines(hunk: Pick<HunkView, "text" | "new_start">): DiffLine[] {
+  const lines = hunk.text.split("\n");
   if (lines.at(-1) === "") lines.pop();
   if (lines[0]?.startsWith("@@") === true) lines.shift();
-  return lines.map((line) => ({
-    kind: line.startsWith("+") ? "add" : line.startsWith("-") ? "remove" : "context",
-    text: line,
-  }));
+  let next = hunk.new_start;
+  return lines.map((text) => {
+    if (text.startsWith("-")) return { kind: "remove", text, line: null };
+    if (text.startsWith("\\")) return { kind: "context", text, line: null };
+    return { kind: text.startsWith("+") ? "add" : "context", text, line: next++ };
+  });
 }
 
 /** The last tool call `run` recorded at or before `at`: what a permission prompt is

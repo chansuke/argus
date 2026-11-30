@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   age,
-  diffLines,
   errorText,
   gateLabel,
+  hunkLines,
   laneRows,
   lastToolCall,
   modelName,
@@ -119,12 +119,15 @@ describe("labels", () => {
     ]);
   });
 
-  it("splits a hunk into lines without its header, keeping blank ones", () => {
-    expect(diffLines("@@ -1,2 +1,2 @@ fn f\n a\n-b\n+\n \n")).toEqual([
-      { kind: "context", text: " a" },
-      { kind: "remove", text: "-b" },
-      { kind: "add", text: "+" },
-      { kind: "context", text: " " },
+  it("numbers a hunk's lines as the new file has them", () => {
+    const text = "@@ -9,3 +10,3 @@ fn f\n a\n-b\n+\n \n+c\n\\ No newline at end of file\n";
+    expect(hunkLines({ text, new_start: 10 })).toEqual([
+      { kind: "context", text: " a", line: 10 },
+      { kind: "remove", text: "-b", line: null },
+      { kind: "add", text: "+", line: 11 },
+      { kind: "context", text: " ", line: 12 },
+      { kind: "add", text: "+c", line: 13 },
+      { kind: "context", text: "\\ No newline at end of file", line: null },
     ]);
   });
 

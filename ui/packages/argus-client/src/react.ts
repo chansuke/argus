@@ -1,6 +1,7 @@
 // React hooks shared by react-dom (desktop) and react-native (phone): no DOM APIs here.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ApiError } from "./gen/api";
+import type { ApiError, ReviewScreen } from "./gen/api";
+import type { Client } from "./index";
 import { toApiError } from "./labels";
 import { RequestIds } from "./request-ids";
 
@@ -40,6 +41,34 @@ export function useSubscription<I, O>(
     };
   }, [op, key]);
   return state !== undefined && state.op === op && state.key === key ? state.live : LOADING;
+}
+
+export interface PinnedReview {
+  live: Live<ReviewScreen>;
+  /** A newer snapshot arrived. It is not shown until `showNewer`. */
+  newer: boolean;
+  showNewer: () => void;
+}
+
+/**
+ * The review screen of one snapshot. It keeps updating (findings, checks, threads), but a
+ * new snapshot never replaces the one being read: the human would give a verdict on code
+ * they have not seen.
+ */
+export function useReview(api: Pick<Client, "review">, job: string): PinnedReview {
+  const latest = useSubscription(api.review, { job });
+  const [pinned, setPinned] = useState<{ job: string; screen: ReviewScreen }>();
+  const shown = pinned?.job === job ? pinned.screen : undefined;
+  const incoming = latest.kind === "ready" ? latest.value : undefined;
+  const sameHead = shown?.head == null || shown.head.tree === incoming?.head?.tree;
+  if (incoming !== undefined && incoming !== shown && (shown === undefined || sameHead)) {
+    setPinned({ job, screen: incoming });
+  }
+  const showNewer = useCallback(() => {
+    if (incoming !== undefined) setPinned({ job, screen: incoming });
+  }, [job, incoming]);
+  if (incoming === undefined || shown === undefined || sameHead) return { live: latest, newer: false, showNewer };
+  return { live: { kind: "ready", value: shown }, newer: true, showNewer };
 }
 
 /** One answer of a query op, asked again when the input changes or `reload` is called.

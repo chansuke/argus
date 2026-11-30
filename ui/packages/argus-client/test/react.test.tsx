@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { useCommand, useQuery, useSubscription } from "../src/react";
+import type { ReviewScreen } from "../src/index";
+import { useCommand, useQuery, useReview, useSubscription } from "../src/react";
 
 afterEach(cleanup);
 
@@ -23,6 +24,62 @@ describe("useSubscription", () => {
     expect(result.current).toEqual({ kind: "loading" });
     act(() => open.get("b")?.error({ kind: "NotFound", what: "job b" }));
     expect(result.current).toEqual({ kind: "failed", error: { kind: "NotFound", what: "job b" } });
+  });
+});
+
+describe("useReview", () => {
+  it("keeps the snapshot being read until the human asks for the newer one", () => {
+    let push: (v: ReviewScreen) => void = () => {};
+    const api = {
+      review: (_: unknown, value: (v: ReviewScreen) => void) => {
+        push = value;
+        return () => {};
+      },
+    };
+    const screen = (tree: string | null, drafts: number): ReviewScreen => ({
+      job: "j",
+      state: { kind: "AwaitingDecision" },
+      base: "b",
+      head: tree === null ? null : { tree, seq: 1 },
+      headline: null,
+      agenda: [],
+      unattached: [],
+      threads: [],
+      reviews: [],
+      checks: [],
+      window: [],
+      drafts,
+      can_merge: false,
+    });
+    const { result } = renderHook(() => useReview(api, "j"));
+    const shown = () => {
+      const { live, newer } = result.current;
+      return live.kind === "ready" ? [live.value.head?.tree, live.value.drafts, newer] : live.kind;
+    };
+    expect(shown()).toBe("loading");
+    act(() => {
+      push(screen(null, 0));
+    });
+    act(() => {
+      push(screen("one", 0));
+    });
+    expect(shown()).toEqual(["one", 0, false]);
+    act(() => {
+      push(screen("one", 1));
+    });
+    expect(shown()).toEqual(["one", 1, false]);
+    act(() => {
+      push(screen("two", 2));
+    });
+    expect(shown()).toEqual(["one", 1, true]);
+    act(() => {
+      push(screen("three", 3));
+    });
+    expect(shown()).toEqual(["one", 1, true]);
+    act(() => {
+      result.current.showNewer();
+    });
+    expect(shown()).toEqual(["three", 3, false]);
   });
 });
 
