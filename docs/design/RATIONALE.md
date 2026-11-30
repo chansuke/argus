@@ -70,7 +70,7 @@ await api.request_review({ request_id: requestId(), job, reviewers: { kind: "Pre
 await api.promote_finding({ request_id: requestId(), job, finding: item.findings[0].id });
 const { text } = await api.preview_feedback({ job, note: "" });
 await api.decide({ request_id: requestId(), job, tree: screen.head!.tree, verdict: "RequestChanges", note: "" });
-await api.answer_permission({ request_id: requestId(), job, run, answer: "Allow" });  // one tap on the phone
+await api.answer_permission({ job, run, since_ms, answer: "Allow" });  // one tap; since_ms names the prompt
 ```
 
 ## Shape

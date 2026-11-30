@@ -60,9 +60,9 @@ export type AnchorInput =
   | { kind: "Window"; start_ms: number; width: Bucket; };
 
 export interface AnswerPermission {
-  request_id: string;
   job: string;
   run: string;
+  since_ms: number;
   answer: PermissionAnswer;
 }
 
