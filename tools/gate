@@ -79,9 +79,12 @@ step_hatches() {
   scripts/check-escape-hatches.sh "$base"
 }
 
-# Tauri resolves crates from the network, so this step is not in the default set.
+# Tauri resolves crates from the network, so this step is not in the default set. The
+# app embeds the built desktop UI, so that is built first.
 step_app() {
-  cargo check --locked --manifest-path crates/argus-app/Cargo.toml
+  (cd ui && pnpm install --frozen-lockfile --silent && pnpm -s --filter @argus/desktop build)
+  cargo fmt --manifest-path crates/argus-app/Cargo.toml --check
+  CARGO_TARGET_DIR=target/app cargo test --locked --manifest-path crates/argus-app/Cargo.toml
 }
 
 default_steps=(fmt clippy test tsgen ts ui-lint ui-test typos actionlint hatches tla lean)
