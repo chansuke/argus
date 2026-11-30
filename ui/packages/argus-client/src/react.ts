@@ -1,10 +1,124 @@
 // React hooks shared by react-dom (desktop) and react-native (phone): no DOM APIs here.
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ApiError } from "./gen/api";
+import { toApiError } from "./labels";
+import { RequestIds } from "./request-ids";
 
-/** Latest value of a subscription op, e.g. useSubscription(api.job, { job }). */
-export function useSubscription<I, O>(op: (input: I, onValue: (v: O) => void) => () => void, input: I): O | undefined {
-  const [value, setValue] = useState<O>();
+/** A value from the host. A screen can only reach `value` once it has arrived. */
+export type Live<O> = { kind: "loading" } | { kind: "ready"; value: O } | { kind: "failed"; error: ApiError };
+
+const LOADING = { kind: "loading" } as const;
+
+/**
+ * Latest value of a subscription op, e.g. useSubscription(api.job, { job }). The value is
+ * kept with the op and input it answers, so after a change of job the old job's value is
+ * never shown (or decided on) as the new one's.
+ */
+export function useSubscription<I, O>(
+  op: (input: I, onValue: (v: O) => void, onError?: (e: unknown) => void) => () => void,
+  input: I,
+): Live<O> {
   const key = JSON.stringify(input);
-  useEffect(() => op(input, setValue), [op, key]);
-  return value;
+  const [state, setState] = useState<{ op: unknown; key: string; live: Live<O> }>();
+  useEffect(() => {
+    let open = true;
+    const set = (live: Live<O>) => {
+      if (open) setState({ op, key, live });
+    };
+    const close = op(
+      JSON.parse(key) as I,
+      (value) => {
+        set({ kind: "ready", value });
+      },
+      (e) => {
+        set({ kind: "failed", error: toApiError(e) });
+      },
+    );
+    return () => {
+      open = false;
+      close();
+    };
+  }, [op, key]);
+  return state !== undefined && state.op === op && state.key === key ? state.live : LOADING;
+}
+
+/** One answer of a query op, asked again when the input changes or `reload` is called.
+ * `null` asks nothing. Like `useSubscription`, it never shows another input's answer. */
+export function useQuery<I, O>(op: (input: I) => Promise<O>, input: I | null): { live: Live<O>; reload: () => void } {
+  const key = JSON.stringify(input);
+  const [turn, setTurn] = useState(0);
+  const [state, setState] = useState<{ op: unknown; key: string; live: Live<O> }>();
+  useEffect(() => {
+    const parsed = JSON.parse(key) as I | null;
+    if (parsed === null) return;
+    let open = true;
+    const set = (live: Live<O>) => {
+      if (open) setState({ op, key, live });
+    };
+    op(parsed).then(
+      (value) => {
+        set({ kind: "ready", value });
+      },
+      (e: unknown) => {
+        set({ kind: "failed", error: toApiError(e) });
+      },
+    );
+    return () => {
+      open = false;
+    };
+  }, [op, key, turn]);
+  const reload = useCallback(() => {
+    setTurn((t) => t + 1);
+  }, []);
+  return { live: state !== undefined && state.op === op && state.key === key ? state.live : LOADING, reload };
+}
+
+export interface Command {
+  /**
+   * Sends one command, unless one is still being sent. `what` is everything it says: a
+   * retry after a failure reuses the request id of the same `what`, so a command that did
+   * arrive is not done twice. Resolves to `undefined` on failure (see `error`).
+   */
+  run: <O>(what: unknown, send: (requestId: string) => Promise<O>) => Promise<O | undefined>;
+  busy: boolean;
+  error: ApiError | null;
+}
+
+export function useCommand(): Command {
+  const ids = useRef(new RequestIds());
+  const sending = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
+  const run = useCallback(async <O>(what: unknown, send: (requestId: string) => Promise<O>) => {
+    if (sending.current) return undefined;
+    sending.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      const out = await send(ids.current.of(what));
+      ids.current.done(what);
+      return out;
+    } catch (e) {
+      setError(toApiError(e));
+      return undefined;
+    } finally {
+      sending.current = false;
+      setBusy(false);
+    }
+  }, []);
+  return { run, busy, error };
+}
+
+/** The time, updated every `everyMs`, for ages such as `6m`. */
+export function useNow(everyMs = 1000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNow(Date.now());
+    }, everyMs);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [everyMs]);
+  return now;
 }

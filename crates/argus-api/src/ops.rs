@@ -74,7 +74,7 @@ macro_rules! api {
             out.push_str("/** One method per op. Subscriptions return an unsubscribe function. */\nexport interface ArgusApi {\n");
             $(
                 let line = match api!(@kind $kind) {
-                    OpKind::Subscribe => format!("  {}(input: {}, onValue: (value: {}) => void): () => void;\n",
+                    OpKind::Subscribe => format!("  {}(input: {}, onValue: (value: {}) => void, onError?: (error: unknown) => void): () => void;\n",
                         stringify!($op), <$input as Wire>::ts_ref(), <$output as Wire>::ts_ref()),
                     _ => format!("  {}(input: {}): Promise<{}>;\n",
                         stringify!($op), <$input as Wire>::ts_ref(), <$output as Wire>::ts_ref()),
