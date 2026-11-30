@@ -81,6 +81,18 @@ describe("Job", () => {
     expect(host.inputs("answer_permission").at(-1)).toEqual({ job, run: "r", since_ms: 900, answer: "Deny" });
   });
 
+  it("does not say it sent an answer when the prompt already had one", async () => {
+    const host = fakeHost();
+    host.answer("timeline", () => ({ items: [], buckets: [] }));
+    host.answer("answer_permission", () => ({ duplicate: true }));
+    host.push("job", asking(700));
+    const user = show(host, { screen: "job", job });
+    await user.click(button("Allow once"));
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toContain("already answered");
+    expect(status.textContent).not.toContain("was sent");
+  });
+
   it("says so when it has no record of the call", async () => {
     const host = fakeHost();
     host.answer("timeline", () => ({ items: [], buckets: [] }));
