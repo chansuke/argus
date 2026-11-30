@@ -60,12 +60,33 @@ function isCommand(op: string): boolean {
   return new Map<string, { kind: string }>(Object.entries(OPS)).get(op)?.kind === "command";
 }
 
+/** Whether `host` is this machine or a tailnet address: the only places argus listens
+ * (`PhoneListen` in crates/argus-host), and where WireGuard encrypts what we send. Only
+ * literal addresses count, as a name may lead anywhere. */
+function isPrivate(host: string): boolean {
+  if (host.startsWith("[")) return host === "[::1]" || /^\[fd7a:115c:a1e0:[0-9a-f:]*\]$/i.test(host);
+  const parts = host.split(".");
+  if (parts.length !== 4 || !parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)) return false;
+  const [a = 0, b = 0] = parts.map(Number);
+  return a === 127 || (a === 100 && b >= 64 && b <= 127);
+}
+
+/** The address without a trailing slash. Throws unless the token is safe to send there:
+ * over https, or to a private address. Not `URL`: React Native's does not check it. */
+function checkedAddress(baseUrl: string): string {
+  const base = baseUrl.trim().replace(/\/+$/, "");
+  const parts = /^(https?):\/\/(\[[0-9a-f:]+\]|[a-z0-9.-]+)(:\d{1,5})?$/i.exec(base);
+  const [, scheme = "", host = ""] = parts ?? [];
+  if (parts === null) throw new Error("The host address must look like http://100.101.102.103:7420");
+  if (scheme.toLowerCase() === "http" && !isPrivate(host)) {
+    throw new Error("An http address must be the host's Tailscale IP address (100.64.0.0 to 100.127.255.255). Use https for any other address.");
+  }
+  return base;
+}
+
 /** `baseUrl` is the host's phone address, e.g. `http://100.101.102.103:7420`. */
 export function websocketTransport(baseUrl: string, pairingToken: string, options: WsOptions = {}): WsTransport {
-  const base = baseUrl.trim().replace(/\/+$/, "");
-  if (!/^https?:\/\/[^/]+$/.test(base)) {
-    throw new Error("The host address must look like http://100.101.102.103:7420");
-  }
+  const base = checkedAddress(baseUrl);
   const open = options.open ?? ((url: string): Socket => new WebSocket(url) as Socket);
   const after =
     options.after ??
@@ -116,7 +137,7 @@ export function websocketTransport(baseUrl: string, pairingToken: string, option
     options.onConnection?.("connecting");
     let opened = false;
     let heard = false;
-    const current = open(`${base.replace(/^http/, "ws")}/ws`);
+    const current = open(`${base.replace(/^http/i, "ws")}/ws`);
     socket = current;
     current.onopen = () => {
       opened = true;

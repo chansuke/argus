@@ -141,9 +141,35 @@ describe("websocketTransport", () => {
     expect(retries).toEqual([]);
   });
 
-  it("refuses an address that is not a host address", () => {
-    for (const url of ["", "100.64.0.1:7420", "ftp://host", "http://host/path"]) {
-      expect(() => websocketTransport(url, "t"), url).toThrow("host address");
+  it("sends the token unencrypted only to this machine or the tailnet", () => {
+    const opened: string[] = [];
+    const open = (url: string) => {
+      opened.push(url);
+      return new FakeSocket(url);
+    };
+    const bad = [
+      "",
+      "100.64.0.1:7420",
+      "ftp://100.64.0.1",
+      "http://100.64.0.1/path",
+      "http://192.168.0.2:7420",
+      "http://100.63.255.255:7420",
+      "http://100.128.0.1:7420",
+      "http://100.64.0.1.example.com:7420",
+      "http://100.64.0.999:7420",
+      "http://100.64.0.1@example.com",
+      "http://example.com",
+      "http://[fd7a:115c:a1e1::1]:7420",
+      "https://token@example.com",
+    ];
+    for (const url of bad) {
+      expect(() => websocketTransport(url, "t", { open }), url).toThrow("address");
     }
+    expect(opened).toEqual([]);
+    for (const url of ["http://100.64.0.1:7420", "http://100.127.255.255", "http://127.0.0.1:7420", "http://[fd7a:115c:a1e0::1]:7420", "https://carbon.example.ts.net"]) {
+      websocketTransport(url, "t", { open }).close();
+    }
+    expect(opened).toHaveLength(5);
+    expect(opened.at(-1)).toBe("wss://carbon.example.ts.net/ws");
   });
 });
