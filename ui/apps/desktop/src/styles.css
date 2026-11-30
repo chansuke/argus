@@ -73,6 +73,9 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
 .small { font-size: 13px; }
 .strong { font-weight: 600; }
 .pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Code and records are shown as stored: no ligatures that join `->` into one sign. */
+.mono, .code, .diff, .record pre { font-variant-ligatures: none; }
+.call { max-height: 360px; overflow-y: auto; }
 .code { padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--deep); line-height: 1.65; white-space: pre-wrap; }
 .error { padding: 12px 14px; border: 1px solid var(--bad-line); border-radius: 8px; background: #2a1c12; color: var(--bad); overflow-wrap: anywhere; }
 .page { min-height: 100vh; padding: 24px 32px; display: flex; flex-direction: column; gap: 20px; }
@@ -151,8 +154,8 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
 .track > .Run { background: #dcc4f5; }
 .track > .Human { background: var(--accent); }
 .track > .failed { background: #c4541a; }
-.event { display: grid; grid-template-columns: 76px 110px minmax(200px, 1fr) 56px; align-items: center; gap: 12px; min-width: 600px; }
-.event.lines { padding: 4px 16px; border-top: 1px solid #22262c; }
+.event { display: grid; grid-template-columns: 76px 110px minmax(200px, 1fr) 64px; align-items: center; gap: 12px; min-width: 640px; padding: 4px 16px; }
+.event + .event { border-top: 1px solid #22262c; }
 
 .record { display: flex; flex-wrap: wrap; }
 .record > * { flex: 1 1 420px; min-width: 0; padding: 14px 16px; }

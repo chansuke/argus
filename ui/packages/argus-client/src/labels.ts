@@ -287,6 +287,15 @@ export function lastToolCall(items: readonly TimelineItem[], run: string, at: nu
   return items.filter((i) => i.kind === "ToolCall" && i.lane.kind === "Agent" && i.lane.run === run && i.at_ms <= at).at(-1);
 }
 
+/** A stored record laid out to be read: all of its JSON, indented. Other text is as stored. */
+export function readable(text: string): string {
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return text;
+  }
+}
+
 const API_ERRORS = new Set<string>(["UnknownOp", "Forbidden", "BadInput", "NotFound", "Rejected", "StaleHead", "Internal"] satisfies ApiError["kind"][]);
 
 function isApiError(e: unknown): e is ApiError {

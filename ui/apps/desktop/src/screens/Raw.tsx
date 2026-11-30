@@ -93,7 +93,7 @@ function Record({ job, record: r, view }: { job: string; record: RawRecord; view
   const [marking, setMarking] = useState(false);
   return (
     <article className="panel flush" aria-label={`Record ${r.fact}`}>
-      <div className="row lines" style={{ padding: "8px 16px" }}>
+      <div className="row" style={{ padding: "8px 16px" }}>
         <span className="mono muted">{r.stamp}</span>
         <span className="chip">{r.format === "Event" ? "argus event" : r.format}</span>
         <span className="mono muted grow">{r.fact}</span>

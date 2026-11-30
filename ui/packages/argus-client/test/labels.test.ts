@@ -11,6 +11,7 @@ import {
   parseModel,
   percent,
   provenanceLink,
+  readable,
   RequestIds,
   requestId,
   threadLabel,
@@ -142,6 +143,11 @@ describe("labels", () => {
     ];
     expect(lastToolCall(items, "r", 8)?.fact).toBe("b");
     expect(lastToolCall(items, "none", 8)).toBeUndefined();
+  });
+
+  it("lays out a whole record and leaves other text alone", () => {
+    expect(readable('{"input":{"command":"git push --force"}}\n')).toBe('{\n  "input": {\n    "command": "git push --force"\n  }\n}');
+    expect(readable("not json {")).toBe("not json {");
   });
 
   it("keeps the host's errors and wraps any other", () => {
