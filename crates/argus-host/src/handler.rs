@@ -1527,13 +1527,14 @@ impl Handler for ApiHandler<'_> {
         let author = author(caller)?;
         let (_, handle) = self.job_handle(&input.job)?;
         let run = RunId(id(&input.run, "run")?);
-        let cli = handle
-            .read(&mut Vec::new(), move |l| {
-                l.views().runs().get(&run).map(|r| match &r.purpose {
-                    RunPurpose::Agent(launch) => Some(launch.cli),
-                    _ => None,
-                })
-            })
+        let (cli, waiting) = handle.read(&mut Vec::new(), move |l| {
+            let cli = l.views().runs().get(&run).map(|r| match &r.purpose {
+                RunPurpose::Agent(launch) => Some(launch.cli),
+                _ => None,
+            });
+            (cli, l.views().progress().permission_since(&run))
+        });
+        let cli = cli
             .ok_or_else(|| ApiError::NotFound {
                 what: format!("run {}", run.0),
             })?
@@ -1551,8 +1552,15 @@ impl Handler for ApiHandler<'_> {
             argus_core::plan::permission_input(cli, answer).ok_or_else(|| ApiError::Rejected {
                 what: format!("{answer:?} has no key in this agent's permission prompt"),
             })?;
+        if waiting != Some(UnixMillis(input.since_ms)) {
+            return Err(ApiError::Rejected {
+                what: "the agent no longer waits at this permission prompt".into(),
+            });
+        }
+        // One input per prompt, whatever the answer: the first one stands.
+        let prompt = format!("{}:{}", run.0, input.since_ms);
         let event = Event::RunInput {
-            input: InputId(derived("input", &input.request_id)),
+            input: InputId(derived("permission", &prompt)),
             run,
             bytes,
         };
@@ -1887,14 +1895,20 @@ mod tests {
     }
 
     /// A host over a fresh store, and a repository on `main` with one commit.
-    fn host() -> (Host, PathBuf, PathBuf) {
-        let root = scratch();
+    /// A repository with one commit on `main`.
+    fn repo_in(root: &Path) -> PathBuf {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
         std::fs::write(repo.join("a.txt"), "one\n").unwrap();
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-qm", "base"]);
+        repo
+    }
+
+    fn host() -> (Host, PathBuf, PathBuf) {
+        let root = scratch();
+        let repo = repo_in(&root);
         let host = Host::start(crate::tests::config(root.join("data"))).unwrap();
         (host, root, repo)
     }
@@ -1995,8 +2009,17 @@ mod tests {
     }
 
     #[test]
-    fn a_permission_answer_is_typed_as_the_agents_own_keys_once() {
-        let (host, _root, repo) = host();
+    fn a_permission_answer_is_typed_once_and_only_into_the_prompt_it_answers() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch();
+        let repo = repo_in(&root);
+        // Stands in for Claude Code: it stays up and reads what is typed. Nothing billed runs.
+        let agent = root.join("claude");
+        std::fs::write(&agent, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = crate::tests::config(root.join("data"));
+        config.tools.claude = agent;
+        let host = Host::start(config).unwrap();
         let input = format!(
             r#"{{"request_id":"req-p","repo":"{}","base":null,"title":"t","prompt":"go","agents":[{{"agent":"Claude","model":null}},{{"agent":"Codex","model":null}}]}}"#,
             repo.display()
@@ -2008,39 +2031,79 @@ mod tests {
         let [claude, codex] = [0, 1].map(|i| jobs[i].as_str().unwrap().to_owned());
         let run_of = |job: &str| {
             let id = argus_core::ids::Id128::parse(job).unwrap();
-            argus_core::ids::Id128::derive("agent", &id.0.to_le_bytes()).to_string()
+            argus_core::ids::RunId(argus_core::ids::Id128::derive("agent", &id.0.to_le_bytes()))
         };
-        let answer = |job: &str, request: &str, answer: &str| {
+        let run = run_of(&claude);
+        let answer = |job: &str, since: i64, answer: &str| {
             let input = format!(
-                r#"{{"request_id":"{request}","job":"{job}","run":"{}","answer":"{answer}"}}"#,
-                run_of(job)
+                r#"{{"job":"{job}","run":"{}","since_ms":{since},"answer":"{answer}"}}"#,
+                run_of(job).0
             );
             call(&host, &Caller::Local, "answer_permission", &input)
         };
+        let rejected = |r: Result<Json, ApiError>| matches!(r, Err(ApiError::Rejected { .. }));
+        let duplicate = |r: Result<Json, ApiError>| r.unwrap().get("duplicate").cloned();
 
-        let ack = answer(&claude, "p-1", "Allow").unwrap();
-        assert_eq!(ack.get("duplicate"), Some(&Json::Bool(false)));
-        let again = answer(&claude, "p-1", "Allow").unwrap();
-        assert_eq!(again.get("duplicate"), Some(&Json::Bool(true)));
-        answer(&claude, "p-2", "Deny").unwrap();
-        assert!(matches!(
-            answer(&claude, "p-3", "AllowAlways"),
-            Err(ApiError::Rejected { .. })
-        ));
-        assert!(matches!(
-            answer(&codex, "p-4", "Allow"),
-            Err(ApiError::Rejected { .. })
-        ));
+        wait_started(&host, &claude, run);
+        assert!(
+            rejected(answer(&claude, 0, "Allow")),
+            "nothing asks for permission yet"
+        );
+
+        let caller = Caller::Agent {
+            run: run.0.to_string(),
+        };
+        let id = argus_core::ids::JobId(argus_core::ids::Id128::parse(&claude).unwrap());
+        let handle = host.inner.jobs.lock().unwrap()[&id].0.clone();
+        // A permission prompt, and when it appeared: what a screen would send back.
+        let ask = || {
+            let body = r#"{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash"}"#;
+            let input = Json::Obj(vec![("body".into(), Json::str(body))]);
+            host.call(&caller, "hook", &input).unwrap();
+            handle
+                .read(&mut Vec::new(), move |l| {
+                    l.views().progress().permission_since(&run)
+                })
+                .expect("the agent waits for a permission")
+                .0
+        };
+        let first = ask();
+        assert!(rejected(answer(&claude, first - 1, "Allow")));
+        assert!(rejected(answer(&claude, first, "AllowAlways")));
+        assert!(rejected(answer(&codex, first, "Allow")));
+        assert_eq!(
+            duplicate(answer(&claude, first, "Allow")),
+            Some(Json::Bool(false))
+        );
+        // A second tap, even on the other button, types nothing: by now the agent may be
+        // showing another prompt.
+        for again in ["Allow", "Deny"] {
+            assert_eq!(
+                duplicate(answer(&claude, first, again)),
+                Some(Json::Bool(true))
+            );
+        }
+
+        let mut second = ask();
+        while second == first {
+            second = ask();
+        }
+        assert!(
+            rejected(answer(&claude, first, "Allow")),
+            "an old screen must not answer the next prompt"
+        );
+        assert_eq!(
+            duplicate(answer(&claude, second, "Deny")),
+            Some(Json::Bool(false))
+        );
         let unknown_run = format!(
-            r#"{{"request_id":"p-5","job":"{claude}","run":"0f8fad5d-d9cb-469f-a165-70867728950e","answer":"Allow"}}"#
+            r#"{{"job":"{claude}","run":"0f8fad5d-d9cb-469f-a165-70867728950e","since_ms":{second},"answer":"Allow"}}"#
         );
         assert!(matches!(
             call(&host, &Caller::Local, "answer_permission", &unknown_run),
             Err(ApiError::NotFound { .. })
         ));
 
-        let id = argus_core::ids::JobId(argus_core::ids::Id128::parse(&claude).unwrap());
-        let handle = host.inner.jobs.lock().unwrap()[&id].0.clone();
         let typed: Vec<String> = handle.read(&mut Vec::new(), |l| {
             l.views()
                 .timeline()

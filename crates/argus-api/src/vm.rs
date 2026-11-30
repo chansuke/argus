@@ -222,8 +222,10 @@ vm_struct! { TaskSaved { task: String } }
 vm_struct! { SendInput { request_id: String, job: String, run: String, text: String } }
 vm_tags! { PermissionAnswer { Allow, AllowAlways, Deny } }
 vm_struct! { /// One tap on an `AwaitingPermission` item (the phone's top queue entry). The host
-/// turns it into the agent's own keystrokes (`plan::permission_input`).
-AnswerPermission { request_id: String, job: String, run: String, answer: PermissionAnswer } }
+/// turns it into the agent's own keystrokes (`plan::permission_input`). `since_ms` is the
+/// item's: it names the prompt. A prompt takes one answer, so a retry or a second tap
+/// needs no request id, and an answer to a prompt that is gone is refused.
+AnswerPermission { job: String, run: String, since_ms: i64, answer: PermissionAnswer } }
 vm_struct! { Bookmark { request_id: String, job: String, fact: String, kind: BookmarkKind, note: String } }
 vm_struct! { RequestInsights { request_id: String, period: String, model: ModelPick } }
 vm_struct! { /// Writes `<target>/<name>/SKILL.md`; `target` is an absolute directory of skills.

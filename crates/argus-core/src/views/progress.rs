@@ -369,6 +369,17 @@ impl Progress {
     pub fn activities(&self) -> impl Iterator<Item = (&RunId, &Activity)> {
         self.activity.iter()
     }
+    /// When the permission prompt `run` waits at appeared; `None` when it waits at none.
+    /// It names the prompt, so an answer can say which one it is for.
+    pub fn permission_since(&self, run: &RunId) -> Option<UnixMillis> {
+        match self.activity.get(run)? {
+            Activity::AwaitingHuman {
+                since,
+                why: WaitReason::Permission { .. },
+            } => Some(*since),
+            _ => None,
+        }
+    }
     pub fn staleness(&self) -> impl Iterator<Item = (&RunId, u32)> {
         self.calls_since_plan_change.iter().map(|(r, n)| (r, *n))
     }
