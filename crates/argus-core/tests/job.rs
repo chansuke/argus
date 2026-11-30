@@ -460,6 +460,134 @@ fn an_abandoned_job_is_abandoned_and_a_failed_agent_is_flagged() {
     assert_eq!(job.glance(T).state, JobState::Abandoned);
 }
 
+/// After a merge or an abandon nothing is left to decide, so only an agent that is still
+/// running and blocked on a permission prompt needs the human.
+#[test]
+fn a_finished_job_needs_the_human_only_for_a_permission_prompt() {
+    use argus_core::event::{CheckRequest, CheckSpec, LeanMode};
+    use argus_core::ids::RepoPath;
+    let now = T + STALL_AFTER_MS + 1;
+    let kinds = |job: &Job| -> Vec<&'static str> {
+        let g = job.glance(now);
+        let kind = |a: &Attention| match a {
+            Attention::AwaitingPermission { .. } => "permission",
+            Attention::Counterexample { .. } => "counterexample",
+            Attention::ChecksFailing { .. } => "checks",
+            Attention::DeliveryFailed { .. } => "delivery",
+            Attention::AwaitingDecision { .. } => "decision",
+            Attention::AgentWaiting { .. } => "waiting",
+            Attention::Stalled { .. } => "stalled",
+            Attention::RunFailed { .. } => "failed",
+        };
+        g.attention.iter().map(kind).collect()
+    };
+    let agent = |resume| {
+        RunPurpose::Agent(AgentLaunch {
+            cli: AgentCli::Claude,
+            model: None,
+            prompt: "feedback".into(),
+            resume,
+        })
+    };
+    for end in [JobState::Merged, JobState::Abandoned] {
+        let mut job = Job::open();
+        // Agent 1 ended its turn, agent 2 went quiet, agent 3 failed.
+        job.agent(1);
+        job.transcript(1, &[turn_end("a1", T)]);
+        job.agent(2);
+        job.transcript(2, &[tool_call("a2", T)]);
+        job.snapshot(10, oid('1'));
+        job.ok(
+            Author::Human,
+            decided(1, Some(oid('1')), Decision::RequestChanges),
+        );
+        let delivery = DecisionId(Id128(1)).delivery_run();
+        let requested = Event::RunRequested {
+            run: delivery,
+            purpose: agent(Some(run(1))),
+        };
+        job.ok(Author::Policy, requested);
+        let started = Event::RunStarted {
+            run: delivery,
+            attempt: Attempt(0),
+            pid: None,
+        };
+        job.ok(Author::Host, started);
+        let failed = Event::RunFinished {
+            run: delivery,
+            attempt: Attempt(0),
+            outcome: RunOutcome::Abandoned,
+        };
+        job.ok(Author::Host, failed);
+        job.agent(3);
+        job.finish(3, RunOutcome::Exited { code: 2 });
+        job.snapshot(11, oid('2'));
+        // Two checks of the head: a proof with a hole, and a tool that did not run.
+        let hole = include_str!("fixtures/lean/sorry.txt");
+        for (n, out, code) in [(20, hole, 0), (21, "error: no such file or directory", 1)] {
+            let request = CheckRequest {
+                tree: oid('2'),
+                base: oid('b'),
+                spec: CheckSpec::Lean {
+                    root: RepoPath::parse(&format!("proofs{n}")).unwrap(),
+                    mode: LeanMode::LakeBuild,
+                },
+            };
+            let requested = Event::RunRequested {
+                run: run(n),
+                purpose: RunPurpose::Check(request),
+            };
+            job.ok(Author::Policy, requested);
+            job.start(n);
+            let lines: Vec<String> = out.lines().map(str::to_owned).collect();
+            job.feed(n, SourceKind::LeanText, SourceOrigin::Stdout, &lines);
+            job.finish(n, RunOutcome::Exited { code });
+        }
+        job.ok(Author::Human, decided(2, Some(oid('2')), Decision::Approve));
+        assert_eq!(
+            kinds(&job),
+            [
+                "counterexample",
+                "checks",
+                "delivery",
+                "waiting",
+                "stalled",
+                "failed"
+            ],
+            "before it is {end:?}"
+        );
+
+        if end == JobState::Merged {
+            let token = job.ledger.views().review().approved_head().unwrap();
+            let merge = Event::RunRequested {
+                run: run(30),
+                purpose: RunPurpose::Merge(token),
+            };
+            job.ok(Author::Human, merge);
+            job.start(30);
+            assert_eq!(job.glance(now).state, JobState::Merging);
+            assert_eq!(kinds(&job).len(), 6, "a merge can still fail");
+            job.finish(30, RunOutcome::Merged { commit: oid('c') });
+        } else {
+            job.ok(Author::Human, decided(3, Some(oid('2')), Decision::Abandon));
+        }
+        let g = job.glance(now);
+        assert_eq!(g.state, end);
+        assert_eq!(kinds(&job), [""; 0], "{end:?}");
+        // The card still tells what the checks found.
+        assert_eq!(g.checks, GateState::Red { open: 2 });
+
+        let hook = r#"{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash"}"#;
+        job.feed(
+            2,
+            SourceKind::ClaudeHook,
+            SourceOrigin::Hook,
+            &[hook.to_owned()],
+        );
+        assert_eq!(kinds(&job), ["permission"], "{end:?}");
+    }
+}
+
 #[test]
 fn blocked_tasks_and_open_leases_are_listed() {
     use argus_core::event::{DevicePlatform, LeaseProvider};

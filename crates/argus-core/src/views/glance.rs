@@ -79,6 +79,24 @@ pub enum Attention {
     },
 }
 
+impl Attention {
+    /// Whether the human is still needed for this once the job is merged or abandoned. An
+    /// agent can outlive its job, and one at a permission prompt is blocked until someone
+    /// answers. The rest is about work that is over.
+    fn outlives_job(&self) -> bool {
+        match self {
+            Attention::AwaitingPermission { .. } => true,
+            Attention::Counterexample { .. }
+            | Attention::ChecksFailing { .. }
+            | Attention::DeliveryFailed { .. }
+            | Attention::AwaitingDecision { .. }
+            | Attention::AgentWaiting { .. }
+            | Attention::Stalled { .. }
+            | Attention::RunFailed { .. } => false,
+        }
+    }
+}
+
 /// An agent with no activity for this long, and not waiting on the human, is `Stalled`.
 pub const STALL_AFTER_MS: i64 = 10 * 60 * 1000;
 
@@ -92,7 +110,7 @@ impl JobViews {
     /// (`delivered` once its delivery run started); a head without a decision ->
     /// `AwaitingDecision`; else `Working`.
     ///
-    /// Attention:
+    /// Attention (once `Merged` or `Abandoned`, only `AwaitingPermission`):
     /// - an agent waiting at a permission prompt -> `AwaitingPermission`
     /// - latest checks on head: `Refuted`/`Holes` -> `Counterexample`, other failures ->
     ///   `ChecksFailing` (one each, from the earliest verdict)
@@ -233,6 +251,9 @@ impl JobViews {
                     run: *run,
                 });
             }
+        }
+        if matches!(state, JobState::Merged | JobState::Abandoned) {
+            attention.retain(Attention::outlives_job);
         }
         attention.sort();
 
