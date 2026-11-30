@@ -53,7 +53,7 @@ For example, `Window` lives in `period` so that events can name it, and
 
 | Package | Holds |
 |---|---|
-| `packages/argus-client` | The generated API, the two transports, labels, and the hooks: `useReview` keeps the snapshot being read, `usePermissionCall` finds the call a prompt is about, and `useCommand` reuses a request id on a retry |
+| `packages/argus-client` | The generated API, the two transports, labels, and the hooks: `useReview` keeps the snapshot being read, and `useCommand` reuses a request id on a retry |
 | `apps/desktop` | The React screens in the Tauri window. `src/route.ts` lists every address |
 | `apps/mobile` | The Expo screens. `src/session.tsx` holds the pairing and the connection |
 
