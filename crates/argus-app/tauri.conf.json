@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "argus",
+  "version": "0.0.0",
+  "identifier": "dev.chansuke.argus",
+  "build": {
+    "frontendDist": "../../ui/apps/desktop/dist",
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeDevCommand": { "script": "pnpm dev", "cwd": "../../ui/apps/desktop" },
+    "beforeBuildCommand": { "script": "pnpm build", "cwd": "../../ui/apps/desktop" }
+  },
+  "app": {
+    "windows": [{ "label": "main", "title": "argus", "width": 1440, "height": 960 }],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' argus-blob: http://argus-blob.localhost; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
+    }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.png"] }
+}
