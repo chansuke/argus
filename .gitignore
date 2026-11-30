@@ -12,3 +12,8 @@ states/
 /ui/apps/desktop/dist/
 # Written by tauri-build
 /crates/argus-app/gen/
+
+# Expo
+/ui/apps/mobile/.expo/
+/ui/apps/mobile/dist/
+/ui/apps/mobile/expo-env.d.ts
