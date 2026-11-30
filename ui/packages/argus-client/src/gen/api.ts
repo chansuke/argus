@@ -638,11 +638,11 @@ export const OPS = {
 
 /** One method per op. Subscriptions return an unsubscribe function. */
 export interface ArgusApi {
-  overview(input: Empty, onValue: (value: Overview) => void): () => void;
-  job(input: JobRef, onValue: (value: JobPulse) => void): () => void;
+  overview(input: Empty, onValue: (value: Overview) => void, onError?: (error: unknown) => void): () => void;
+  job(input: JobRef, onValue: (value: JobPulse) => void, onError?: (error: unknown) => void): () => void;
   timeline(input: TimelineQuery): Promise<TimelinePage>;
   raw(input: RawQuery): Promise<RawPage>;
-  review(input: JobRef, onValue: (value: ReviewScreen) => void): () => void;
+  review(input: JobRef, onValue: (value: ReviewScreen) => void, onError?: (error: unknown) => void): () => void;
   presets(input: Empty): Promise<Presets>;
   request_review(input: RequestReview): Promise<RunRefs>;
   request_check(input: RequestCheck): Promise<RunRef>;
