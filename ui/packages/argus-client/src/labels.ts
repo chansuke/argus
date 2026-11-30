@@ -1,6 +1,7 @@
 // What the screens say about view models, shared by the desktop and the phone so both
 // word the same state the same way. Pure: no DOM, no clock (callers pass `now`).
 import type {
+  Ack,
   Activity,
   Attention,
   CheckCard,
@@ -285,6 +286,14 @@ export function hunkLines(hunk: Pick<HunkView, "text" | "new_start">): DiffLine[
  * probably about. The prompt itself names only the tool. */
 export function lastToolCall(items: readonly TimelineItem[], run: string, at: number): TimelineItem | undefined {
   return items.filter((i) => i.kind === "ToolCall" && i.lane.kind === "Agent" && i.lane.run === run && i.at_ms <= at).at(-1);
+}
+
+/** What became of an answer to a permission prompt. A prompt takes one answer, so a second
+ * one (another tap, another device, a retry) is acknowledged but not typed. */
+export function answeredText(ack: Ack): string {
+  return ack.duplicate
+    ? "This prompt was already answered, so nothing more was typed. If it is still there, answer it in the terminal."
+    : "Your answer was sent to the agent's terminal. If the prompt is still there, answer it in the terminal.";
 }
 
 /** A stored record laid out to be read: all of its JSON, indented. Other text is as stored. */

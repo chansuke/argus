@@ -3,10 +3,12 @@ import {
   activityText,
   age,
   agentName,
+  answeredText,
   gateLabel,
   percent,
   stateLabel,
   taskLabel,
+  type Ack,
   type AgentNow,
   type JobDetail as Detail,
   type PermissionAnswer,
@@ -90,11 +92,11 @@ function Body({ detail }: { detail: Detail }) {
 function PermissionPanel({ job, ask, agent, now }: { job: string; ask: PermissionAsk; agent: AgentNow | undefined; now: number }) {
   const api = useApi();
   const command = useCommand();
-  const [sent, setSent] = useState(false);
+  const [sent, setSent] = useState<Ack | null>(null);
   const call = usePermissionCall(api, job, ask);
   const answer = async (answer: PermissionAnswer) => {
     const ack = await command.run([ask, answer], () => api.answer_permission({ job, run: ask.run, since_ms: ask.since_ms, answer }));
-    if (ack !== undefined) setSent(true);
+    if (ack !== undefined) setSent(ack);
   };
   return (
     <section aria-labelledby="permission" className="panel alarm">
@@ -119,8 +121,8 @@ function PermissionPanel({ job, ask, agent, now }: { job: string; ask: Permissio
           )
         }
       </Loaded>
-      {sent ? (
-        <p role="status">Your answer was sent to the agent&apos;s terminal. If the prompt is still there, answer it in the terminal.</p>
+      {sent !== null ? (
+        <p role="status">{answeredText(sent)}</p>
       ) : (
         <div className="row">
           <button type="button" disabled={command.busy} onClick={() => void answer("Deny")}>
