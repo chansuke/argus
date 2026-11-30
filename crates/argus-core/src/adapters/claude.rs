@@ -5,9 +5,10 @@
 use argus_json::Json;
 
 use super::touch::{inserted, shell_paths};
-use crate::command::{CommandSpec, PermissionAnswer, PlanEnv, WatchSpec, Workdir};
+use crate::command::{CommandSpec, PermissionAnswer, PlanEnv, StartupStep, WatchSpec, Workdir};
 use crate::event::AgentLaunch;
 use crate::ids::{ModelId, RecordKey, ToolCallId, ToolName, UnixMillis};
+use crate::models::AgentCli;
 use crate::source::{
     AgentEvent, AgentWhat, AskedCall, Decoded, FileTouch, Observation, PlanItem, PlanOp,
     PlanStatus, SourceKind, TokenUsage, TouchHow,
@@ -82,6 +83,7 @@ pub(crate) fn launch(launch: &AgentLaunch, env: &PlanEnv) -> CommandSpec {
         ],
         artifacts: false,
         timeout: None,
+        startup: Some(AgentCli::Claude),
     }
 }
 
@@ -152,6 +154,72 @@ pub(crate) fn permission_keys(
         PermissionAnswer::Deny => Some(b"\x1b".to_vec()),
         PermissionAnswer::AllowAlways => None,
     }
+}
+
+/// The folder-trust question of a repository Claude has not been used in (2.1.329). It
+/// selects "No, exit", so Down moves to "Yes" and Enter confirms, but only once the
+/// marker is seen on "Yes". (Trust is kept for the repository, not for one worktree.)
+///
+/// The answer gives the folder's own Claude settings and hooks the right to run, so
+/// nothing an agent prints may be taken for the question: it must be the first thing on
+/// the screen, where only Claude's own startup can be, and say exactly this.
+pub(crate) fn startup_step(screen: &str, pressed: u32) -> StartupStep {
+    const FIRST: &str = "Accessingworkspace:";
+    const NO_SELECTED: &str = "❯No,exitYes,Itrustthisfolder";
+    const YES_SELECTED: &str = "No,exit❯Yes,Itrustthisfolder";
+    const END: &str = "Entertoconfirm·Esctocancel";
+    let press = |keys: &[u8], last| StartupStep::Press {
+        keys: keys.to_vec(),
+        last,
+    };
+    let shown = visible(screen);
+    let shown = shown.trim_start_matches('─');
+    if !shown.starts_with(FIRST) {
+        return match FIRST.starts_with(shown) {
+            true => StartupStep::Wait,
+            false => StartupStep::Done,
+        };
+    }
+    let Some((menu, after)) = shown.split_once(END) else {
+        return StartupStep::Wait;
+    };
+    // Down redraws only the two choices, below everything else.
+    match after {
+        "" if menu.ends_with(YES_SELECTED) => press(b"\r", true),
+        "" if !menu.ends_with(NO_SELECTED) => StartupStep::Done,
+        "" if pressed == 0 => press(b"\x1b[B", false),
+        "" => StartupStep::Wait,
+        YES_SELECTED if menu.ends_with(NO_SELECTED) => press(b"\r", true),
+        _ if YES_SELECTED.starts_with(after) => StartupStep::Wait,
+        _ => StartupStep::Done,
+    }
+}
+
+/// The text a terminal was sent, without escape sequences and blanks (Claude draws most
+/// blanks as cursor moves).
+fn visible(screen: &str) -> String {
+    let mut out = String::new();
+    let mut chars = screen.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                // CSI: up to a final byte. OSC: up to BEL, or ESC of its ESC \.
+                Some('[') => {
+                    chars.find(|c| ('@'..='~').contains(c));
+                }
+                Some(']') => {
+                    let end = chars.find(|c| matches!(c, '\x07' | '\x1b'));
+                    if end == Some('\x1b') {
+                        chars.next();
+                    }
+                }
+                _ => {}
+            },
+            c if c.is_whitespace() || c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// One transcript line.
@@ -951,5 +1019,70 @@ mod tests {
             assert_eq!(deny, Some(b"\x1b".to_vec()), "{tool:?}");
             assert_eq!(keys(tool, PermissionAnswer::AllowAlways), None);
         }
+    }
+
+    /// Claude Code 2.1.329's folder-trust question as it draws it, at a made-up path.
+    const TRUST: &str = concat!(
+        "\x1b7\x1b[r\x1b8\x1b[?25l\n\n\x1b[38;5;220m────────\x1b[39m\n\n",
+        "\x1b[2G\x1b[1mAccessing\x1b[12Gworkspace:\x1b[22m\n\n\x1b[2G\x1b[1m/data/worktrees/w\x1b[22m\n\n",
+        "\x1b[2GQuick\x1b[8Gsafety\x1b[15Gcheck:\x1b[22GIs this a project you trust?\n\n",
+        "\x1b[2G\x1b]8;id=a;https://code.claude.com/docs/en/security\x07Security guide\x1b]8;;\x07\n\n",
+        "\x1b[2G\x1b[38;5;153m❯\x1b[4GNo,\x1b[8Gexit\x1b[39m\n\n",
+        "\x1b[4GYes,\x1b[9GI\x1b[11Gtrust\x1b[17Gthis\x1b[22Gfolder\n\n",
+        "\x1b[2GEnter\x1b[8Gto\x1b[11Gconfirm\x1b[19G·\x1b[21GEsc to cancel\n\n",
+    );
+    /// What one Down changes: the marker moves to the other line.
+    const MOVED: &str =
+        " \x1b[4GNo, exit\n\x1b[1C\x1b[1B\x1b[38;5;153m❯\x1b[4GYes, I trust this folder\x1b[39m\n";
+
+    #[test]
+    fn the_folder_trust_question_is_confirmed_only_on_yes() {
+        let down = StartupStep::Press {
+            keys: b"\x1b[B".to_vec(),
+            last: false,
+        };
+        let enter = StartupStep::Press {
+            keys: b"\r".to_vec(),
+            last: true,
+        };
+        assert_eq!(startup_step(TRUST, 0), down);
+        // Pressed, but the marker is still on "No": Enter would end the session.
+        assert_eq!(startup_step(TRUST, 1), StartupStep::Wait);
+        let moved = format!("{TRUST}{MOVED}");
+        assert_eq!(startup_step(&moved, 1), enter);
+        assert_eq!(startup_step(&moved, 0), enter, "Yes was already selected");
+        // While it is drawn, or redrawn, it is neither answered nor given up on.
+        let whole = TRUST.trim_end().len();
+        for (i, _) in TRUST[..whole].char_indices() {
+            assert_eq!(startup_step(&TRUST[..i], 0), StartupStep::Wait, "{i}");
+        }
+        let yes = moved.rfind("folder").unwrap() + "folder".len();
+        for (i, _) in moved[..yes].char_indices().filter(|(i, _)| *i >= whole) {
+            assert_eq!(startup_step(&moved[..i], 1), StartupStep::Wait, "{i}");
+        }
+        // Anything after the answer is the session: the question is gone.
+        for after in ["x", "Claude Code v2.1.329", MOVED] {
+            let screen = format!("{moved}{after}");
+            assert_eq!(startup_step(&screen, 1), StartupStep::Done, "{after:?}");
+        }
+    }
+
+    /// Once the session started, the screen is the agent's: it can print anything, this
+    /// question included.
+    #[test]
+    fn only_the_first_thing_on_screen_is_taken_for_the_trust_question() {
+        let moved = format!("{TRUST}{MOVED}");
+        for before in ["Claude Code v2.1.329\n", "❯ \n", "x"] {
+            let screen = format!("\x1b[1m{before}{moved}");
+            assert_eq!(startup_step(&screen, 0), StartupStep::Done, "{before:?}");
+            assert_eq!(startup_step(&screen, 1), StartupStep::Done, "{before:?}");
+        }
+        // Another question in its place, or another choice selected.
+        let other = TRUST.replace("\x1b[8Gexit", "\x1b[8Glater");
+        assert_eq!(startup_step(&other, 0), StartupStep::Done);
+        let wide = format!("{TRUST}❯ Yes, and trust every folder\n");
+        assert_eq!(startup_step(&wide, 0), StartupStep::Done);
+        let wrong = format!("{TRUST}❯ Yes, I trust this folder and its parents\n");
+        assert_eq!(startup_step(&wrong, 0), StartupStep::Done);
     }
 }

@@ -50,7 +50,8 @@ pub enum Event {
         attempt: Attempt,
         pid: Option<u32>,
     },
-    /// Bytes the human typed or sent into a running agent's terminal.
+    /// Bytes sent into a running agent's terminal: what the human typed, or what the host
+    /// pressed at a question before the session (`plan::startup_step`).
     RunInput {
         input: InputId,
         run: RunId,
@@ -687,8 +688,8 @@ impl Event {
             // Policy cancels idle agents before a feedback delivery and live runs on Abandon.
             Event::RunCancelRequested { .. } => matches!(author, Human | Policy),
             Event::TaskSet { .. } => matches!(author, Human | Agent(_)),
-            Event::RunInput { .. }
-            | Event::ThreadOpened { .. }
+            Event::RunInput { .. } => matches!(author, Human | Host),
+            Event::ThreadOpened { .. }
             | Event::Replied { .. }
             | Event::ThreadResolved { .. }
             | Event::FindingPromoted { .. }

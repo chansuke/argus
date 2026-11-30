@@ -57,6 +57,7 @@ pub(crate) fn command(req: &CheckRequest, env: &PlanEnv) -> CommandSpec {
         watch: Vec::new(),
         artifacts: false,
         timeout: None,
+        startup: None,
     }
 }
 

@@ -67,6 +67,7 @@ pub(crate) fn launch(launch: &AgentLaunch, env: &PlanEnv) -> CommandSpec {
         watch: Vec::new(),
         artifacts: false,
         timeout: None,
+        startup: None,
     }
 }
 

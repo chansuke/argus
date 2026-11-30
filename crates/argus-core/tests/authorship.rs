@@ -121,6 +121,18 @@ fn writers(event: &Event) -> Vec<Author> {
         .collect()
 }
 
+/// Keys typed into an agent's terminal can approve what it does, so no agent or policy
+/// may send any. The host does only at startup (`plan::startup_step`).
+#[test]
+fn only_the_human_and_the_host_type_into_an_agents_terminal() {
+    let input = Event::RunInput {
+        input: argus_core::ids::InputId(Id128(1)),
+        run: RunId(Id128(1)),
+        bytes: b"1".to_vec(),
+    };
+    assert_eq!(writers(&input), [Author::Human, Author::Host]);
+}
+
 #[test]
 fn each_event_has_its_authors() {
     let started = Event::RunStarted {

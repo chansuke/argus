@@ -8,14 +8,16 @@ use std::process::ExitStatus;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use argus_core::command::{CommandSpec, Effect, Invocation, PlanEnv, Workdir};
+use argus_core::command::{CommandSpec, Effect, Invocation, PlanEnv, StartupStep, Workdir};
 use argus_core::event::{Author, Event, RunOutcome};
-use argus_core::ids::{CommitOid, JobId, RunId, TreeOid};
+use argus_core::ids::{Attempt, CommitOid, Id128, InputId, JobId, RunId, TreeOid};
 use argus_core::ledger::SourceCursor;
+use argus_core::models::AgentCli;
+use argus_core::plan;
 use argus_core::source::{SourceKind, SourceMeta, SourceOrigin};
 use argus_log::BlobStore;
 
@@ -467,9 +469,16 @@ pub(crate) fn spawn_capture(
             }
         });
     }
+    // Ends by itself: when there is nothing to answer, or when the output does.
+    let screen = spec.startup.filter(|_| spec.terminal).map(|cli| {
+        let (screen, shown) = mpsc::channel();
+        let (run, attempt, ledger) = (env.run, env.attempt, ledger.clone());
+        std::thread::spawn(move || answer_startup(cli, run, attempt, &shown, &ledger));
+        screen
+    });
     let readers = [
-        pump(child.stdout.take(), out, ledger.clone()),
-        pump(child.stderr.take(), err, ledger.clone()),
+        pump(child.stdout.take(), out, ledger.clone(), screen),
+        pump(child.stderr.take(), err, ledger.clone(), None),
     ];
 
     // Stopping: SIGTERM to the process group, then SIGKILL once the grace has passed.
@@ -589,6 +598,7 @@ fn pump(
     stream: Option<impl Read + Send + 'static>,
     cursor: SourceCursor,
     ledger: Sender<Cmd>,
+    screen: Option<Sender<Vec<u8>>>,
 ) -> Option<JoinHandle<()>> {
     let mut stream = stream?;
     Some(std::thread::spawn(move || {
@@ -597,7 +607,13 @@ fn pump(
         loop {
             match stream.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => observe(&ledger, cursor.meta.id, framer.push(&buf[..n])),
+                Ok(n) => {
+                    observe(&ledger, cursor.meta.id, framer.push(&buf[..n]));
+                    if let Some(screen) = &screen {
+                        // Nobody listens once the startup question is dealt with.
+                        let _ = screen.send(buf[..n].to_vec());
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
@@ -608,6 +624,47 @@ fn pump(
             framer.finish().into_iter().collect(),
         );
     }))
+}
+
+/// How long a screen must be still before its question is answered: keys sent while it
+/// is being drawn are misread (seen on Claude Code 2.1.329).
+const STILL: Duration = Duration::from_secs(1);
+
+/// The most output a startup question is looked for in. Claude's is about 1.3 KB.
+const STARTUP_SCREEN: usize = 16 * 1024;
+
+/// Answers an agent's question before its session (`plan::startup_step`). The keys are
+/// `RunInput`s by the host, so they are on record before they are typed, like the
+/// human's, and a retried attempt is asked, and answered, again.
+fn answer_startup(
+    cli: AgentCli,
+    run: RunId,
+    attempt: Attempt,
+    shown: &Receiver<Vec<u8>>,
+    ledger: &Sender<Cmd>,
+) {
+    let mut screen = Vec::new();
+    let mut pressed = 0;
+    while screen.len() <= STARTUP_SCREEN {
+        match shown.recv_timeout(STILL) {
+            Ok(bytes) => screen.extend(bytes),
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                let (bytes, last) = match plan::startup_step(cli, &screen, pressed) {
+                    StartupStep::Wait => continue,
+                    StartupStep::Done => return,
+                    StartupStep::Press { keys, last } => (keys, last),
+                };
+                let name = format!("{}:{}:{pressed}", run.0, attempt.0);
+                let input = InputId(Id128::derive("startup", name.as_bytes()));
+                let event = Event::RunInput { input, run, bytes };
+                if ledger_thread::submit(ledger, Author::Host, event).is_err() || last {
+                    return;
+                }
+                pressed += 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -656,6 +713,7 @@ mod tests {
             watch: Vec::new(),
             artifacts: false,
             timeout: None,
+            startup: None,
         }
     }
 

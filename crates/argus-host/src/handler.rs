@@ -2194,6 +2194,98 @@ mod tests {
         host.shutdown();
     }
 
+    /// A stand-in for Claude Code that asks its folder-trust question the way 2.1.329
+    /// does, reports the keys it gets in its transcript, and later prints the question
+    /// again, as an agent reading about it could.
+    #[test]
+    fn the_folder_trust_question_is_answered_once_and_recorded_as_the_hosts_keys() {
+        use argus_core::JobLedger;
+        use argus_core::ids::UnixMillis;
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch();
+        let repo = repo_in(&root);
+        let logs = root.join("data/home/.claude/projects/w");
+        std::fs::create_dir_all(&logs).unwrap();
+        let agent = root.join("claude");
+        let script = r#"#!/bin/sh
+stty raw -echo
+menu() {
+  printf '\033[38;5;220m────\033[39m\r\n\033[2GAccessing\033[12Gworkspace:\r\n\033[2G/w\r\n'
+  printf '\033[2G❯\033[4GNo,\033[8Gexit\r\n\033[4GYes,\033[9GI\033[11Gtrust\033[17Gthis\033[22Gfolder\r\n'
+  printf '\033[2GEnter to confirm · Esc to cancel\r\n'
+}
+keys() { dd bs=1 count="$1" 2>/dev/null | od -An -tx1 | tr -d ' \n'; }
+menu
+first=$(keys 3)
+printf ' \033[4GNo, exit\r\n\033[38;5;153m❯\033[4GYes, I trust this folder\033[39m\r\n'
+second=$(keys 1)
+menu
+printf '{"type":"user","uuid":"k","message":{"role":"user","content":"%s %s"}}\n' "$first" "$second" > "LOGS/$ARGUS_RUN.jsonl"
+third=$(keys 1)
+printf '{"type":"user","uuid":"k2","message":{"role":"user","content":"then %s"}}\n' "$third" >> "LOGS/$ARGUS_RUN.jsonl"
+exec cat >/dev/null
+"#;
+        std::fs::write(&agent, script.replace("LOGS", &logs.display().to_string())).unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = crate::tests::config(root.join("data"));
+        config.tools.claude = agent;
+        let host = Host::start(config).unwrap();
+        let input = format!(
+            r#"{{"request_id":"req-t","repo":"{}","base":null,"title":"t","prompt":"go","agents":[{{"agent":"Claude","model":null}}]}}"#,
+            repo.display()
+        );
+        let started = call(&host, &Caller::Local, "start_jobs", &input).unwrap();
+        let Some(Json::Arr(jobs)) = started.get("jobs") else {
+            panic!()
+        };
+        let job = jobs[0].as_str().unwrap().to_owned();
+        let id = argus_core::ids::Id128::parse(&job).unwrap();
+        let run = argus_core::ids::Id128::derive("agent", &id.0.to_le_bytes()).to_string();
+
+        let all = |l: &JobLedger| -> Vec<(String, String)> {
+            let (from, to) = (UnixMillis(0), UnixMillis(i64::MAX));
+            let items = l.views().timeline().range(from, to);
+            items
+                .map(|(_, _, i)| (format!("{:?}", i.lane), i.title.clone()))
+                .collect()
+        };
+        let said = move |text: &'static str| {
+            move |l: &JobLedger| all(l).iter().any(|(_, title)| title == text)
+        };
+        // Down, then Enter once "Yes" was selected.
+        until(&host, &job, said("1b5b42 0d"));
+        // The same question again is not argus's to answer: only the human's key arrives.
+        let typed = format!(r#"{{"request_id":"h","job":"{job}","run":"{run}","text":"x"}}"#);
+        call(&host, &Caller::Local, "send_input", &typed).unwrap();
+        until(&host, &job, said("then 78"));
+
+        let handle = host.inner.jobs.lock().unwrap()[&argus_core::ids::JobId(id)]
+            .0
+            .clone();
+        let items = handle.read(&mut Vec::new(), move |l| all(l));
+        let pressed: Vec<_> = items
+            .iter()
+            .filter(|(_, title)| title.starts_with("pressed"))
+            .collect();
+        assert_eq!(pressed.len(), 2, "{items:?}");
+        assert!(
+            pressed.iter().all(|(lane, _)| lane == "Host"),
+            "{pressed:?}"
+        );
+        let human: Vec<_> = items.iter().filter(|(lane, _)| lane == "Human").collect();
+        assert!(human.iter().any(|(_, title)| title == "x"), "{human:?}");
+        let stats = host.inner.store.analytics().unwrap();
+        let job_stats = &stats.jobs[&argus_core::ids::JobId(id)];
+        let inputs: u64 = job_stats
+            .runs
+            .values()
+            .flat_map(|r| r.hours.values())
+            .map(|c| c.human_inputs)
+            .sum();
+        assert_eq!(inputs, 1, "only the human's own key counts as their work");
+        host.shutdown();
+    }
+
     #[test]
     fn only_plan_rows_that_set_task_can_change_have_a_key() {
         use super::{PlanStatus, plan_rows, progress};

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::event::*;
 use crate::ids::*;
+use crate::models::AgentCli;
 use crate::source::SourceKind;
 
 #[derive(Clone, Debug)]
@@ -56,6 +57,20 @@ pub struct CommandSpec {
     /// Export `ARGUS_ARTIFACT_DIR`; files left there become `ArtifactCaptured` events.
     pub artifacts: bool,
     pub timeout: Option<Duration>,
+    /// The agent whose question at startup the host answers (`plan::startup_step`).
+    pub startup: Option<AgentCli>,
+}
+
+/// What to do about an agent's question before its session starts.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum StartupStep {
+    /// The screen does not show yet whether, or how, to answer.
+    Wait,
+    /// Press `keys` now. After the `last` ones there is nothing more to answer.
+    Press { keys: Vec<u8>, last: bool },
+    /// Nothing is asked, or not in a way argus knows. Never look at this screen again:
+    /// from here on the agent decides what it shows.
+    Done,
 }
 
 #[derive(Clone, Debug)]
