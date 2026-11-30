@@ -1,0 +1,436 @@
+import { act, cleanup, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it } from "vitest";
+import type { Attention, CheckCard, Verdict } from "@argus/client";
+import { App } from "../src/App";
+import { href, type Route } from "../src/route";
+import { ACK, fakeHost, overview, pulse, review, type FakeHost } from "./fake";
+
+afterEach(cleanup);
+
+function show(host: FakeHost, route: Route) {
+  window.location.hash = href(route);
+  render(<App api={host.api} />);
+  return userEvent.setup();
+}
+
+const button = (name: string | RegExp) => screen.getByRole("button", { name });
+const job = "j1";
+
+describe("Glance", () => {
+  it("keeps the host's order and opens the screen that answers each item", () => {
+    const host = fakeHost();
+    const item = (attention: Attention) => ({ job, title: "uploader retry", attention });
+    host.push(
+      "overview",
+      overview({
+        queue: [
+          item({ kind: "AwaitingPermission", since_ms: 9, run: "r" }),
+          item({ kind: "Counterexample", since_ms: 1 }),
+          item({ kind: "AwaitingDecision", since_ms: 5 }),
+        ],
+      }),
+    );
+    show(host, { screen: "glance" });
+    const queue = screen.getByRole("list", { name: /Needs you/ });
+    const links = within(queue).getAllByRole("link");
+    expect(links.map((l) => l.getAttribute("href"))).toEqual(["#/jobs/j1/job", "#/jobs/j1/checks", "#/jobs/j1/review"]);
+  });
+});
+
+describe("Job", () => {
+  const asking = (since_ms: number) =>
+    pulse({
+      attention: [{ kind: "AwaitingPermission", since_ms, run: "r" }],
+      agents: [
+        {
+          run: "r",
+          agent: "Claude",
+          model: "opus",
+          activity: { kind: "AwaitingHuman", since_ms, permission: "Claude needs your permission to use Bash" },
+          calls_since_plan_change: 0,
+        },
+      ],
+    });
+
+  it("answers the prompt on screen, shows what it may be about, and keeps typing away from it", async () => {
+    const host = fakeHost();
+    const lane = { kind: "Agent", run: "r" } as const;
+    host.answer("timeline", () => ({
+      items: [{ fact: "src:3.0", lane, kind: "ToolCall", title: "Bash: git push --force", at_ms: 600, end_ms: null, ok: null }],
+      buckets: [],
+    }));
+    host.answer("answer_permission", ACK);
+    host.push("job", asking(700));
+    const user = show(host, { screen: "job", job });
+    expect(await screen.findByText("Bash: git push --force")).toBeTruthy();
+    expect(screen.getByRole("link", { name: /full call/ }).getAttribute("href")).toBe("#/jobs/j1/raw/fact/src%3A3.0");
+    expect(screen.getByRole("textbox", { name: "Answer the permission prompt first" }).hasAttribute("disabled")).toBe(true);
+
+    await user.click(button("Allow once"));
+    expect(host.inputs("answer_permission")).toEqual([{ job, run: "r", since_ms: 700, answer: "Allow" }]);
+    expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+
+    // The next prompt is a new question.
+    act(() => {
+      host.push("job", asking(900));
+    });
+    await user.click(button("Deny"));
+    expect(host.inputs("answer_permission").at(-1)).toEqual({ job, run: "r", since_ms: 900, answer: "Deny" });
+  });
+
+  it("says so when it has no record of the call", async () => {
+    const host = fakeHost();
+    host.answer("timeline", () => ({ items: [], buckets: [] }));
+    host.push("job", asking(700));
+    show(host, { screen: "job", job });
+    expect(await screen.findByText(/no record of the call/)).toBeTruthy();
+  });
+
+  it("asks before it cancels a run", async () => {
+    const host = fakeHost();
+    const activity = { kind: "Thinking", since_ms: 1 } as const;
+    host.push("job", pulse({ agents: [{ run: "r", agent: "Codex", model: null, activity, calls_since_plan_change: 0 }] }));
+    const user = show(host, { screen: "job", job });
+    await user.click(button("Cancel run"));
+    expect(host.inputs("cancel_run")).toEqual([]);
+    await user.click(button("Cancel this run"));
+    expect(host.inputs("cancel_run")).toEqual([{ job, run: "r" }]);
+  });
+
+  it("offers a status only on the plan rows it can change", async () => {
+    const host = fakeHost();
+    const row = { depth: 0, status: { kind: "Pending" } as const, share: 0, source: "s", counted: true };
+    host.push("job", pulse({}, { plan: [{ ...row, key: "k1", title: "mine" }, { ...row, key: null, title: "the agent's" }] }));
+    const user = show(host, { screen: "job", job });
+    expect(screen.queryByRole("combobox", { name: /the agent's/ })).toBeNull();
+    await user.selectOptions(screen.getByRole("combobox", { name: "Status of mine" }), "Done");
+    expect(host.inputs("set_task")).toEqual([
+      { job, task: "k1", parent: null, title: null, weight: null, status: { kind: "Done", result: null } },
+    ]);
+  });
+});
+
+describe("Review", () => {
+  it("leads to a verdict on the snapshot being read, even after a newer one arrives", async () => {
+    const host = fakeHost();
+    host.push("review", review("old"));
+    const user = show(host, { screen: "review", job });
+    const verdict = () => screen.getByRole("link", { name: /Give a verdict/ }).getAttribute("href");
+    expect(verdict()).toBe("#/jobs/j1/decide/old");
+    act(() => {
+      host.push("review", review("new"));
+    });
+    expect(verdict()).toBe("#/jobs/j1/decide/old");
+    await user.click(button("Show the new snapshot"));
+    expect(verdict()).toBe("#/jobs/j1/decide/new");
+  });
+
+  it("drafts a comment on the new file's line, and keeps the text when saving fails", async () => {
+    const host = fakeHost();
+    let fail = true;
+    host.answer("open_thread", () => {
+      if (fail) throw new Error("connection lost");
+      return ACK();
+    });
+    host.push("review", review("t"));
+    const user = show(host, { screen: "review", job });
+    await user.click(button("Comment on line 49"));
+    await user.type(screen.getByRole("textbox", { name: "Draft comment on line 49" }), "why?");
+    await user.click(button("Save draft"));
+    expect((await screen.findByRole("alert")).textContent).toBe("connection lost");
+    expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Draft comment on line 49" }).value).toBe("why?");
+
+    fail = false;
+    await user.click(button("Save draft"));
+    expect(screen.queryByRole("textbox", { name: /Draft comment/ })).toBeNull();
+    const [first, second] = host.inputs("open_thread");
+    expect(first).toMatchObject({ job, anchor: { kind: "Code", tree: "t", path: "src/lease.rs", start: 49, end: 49 }, body: "why?" });
+    expect(second).toEqual(first);
+  });
+
+  it("asks exactly the models typed, and nothing while one is misspelled", async () => {
+    const host = fakeHost();
+    host.answer("presets", () => ({ default: "default", presets: [] }));
+    host.answer("request_review", () => ({ runs: [] }));
+    host.push("review", review("t"));
+    const user = show(host, { screen: "review", job });
+    await user.selectOptions(screen.getByRole("combobox", { name: "Reviewers" }), "models");
+    const models = screen.getByRole("textbox", { name: /Models/ });
+    await user.type(models, "claude:opus, codx:gpt-5");
+    expect(button("Review the latest snapshot").hasAttribute("disabled")).toBe(true);
+    await user.clear(models);
+    await user.type(models, "claude:opus, codex:gpt-5:high");
+    await user.click(button("Review the latest snapshot"));
+    expect(host.inputs("request_review")).toEqual([
+      expect.objectContaining({
+        job,
+        lens: "General",
+        focus: null,
+        reviewers: {
+          kind: "Models",
+          models: [
+            { agent: "Claude", model: "opus", effort: null },
+            { agent: "Codex", model: "gpt-5", effort: "High" },
+          ],
+        },
+      }),
+    ]);
+  });
+});
+
+describe("Decide", () => {
+  const decide = (host: FakeHost, tree: string | null) => show(host, { screen: "decide", job, tree });
+  const sent = (tree: string | null, verdict: Verdict, note: string) => expect.objectContaining({ job, tree, verdict, note }) as unknown;
+
+  it("takes no verdict on a snapshot that is no longer the head", () => {
+    const host = fakeHost();
+    host.push("review", review("seen"));
+    decide(host, "seen");
+    expect(screen.getByRole("radio", { name: /Approve/ })).toBeTruthy();
+    act(() => {
+      host.push("review", review("newer"));
+    });
+    expect(screen.getByRole("alert").textContent).toContain("The code changed");
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("sends feedback only after showing the host's exact text for this note", async () => {
+    const host = fakeHost();
+    host.answer("preview_feedback", (input) => {
+      const { note } = input as { note: string };
+      return note === "" ? { text: "", comments: 0 } : { text: `${note}\n\n- a.rs:1: x\n`, comments: 1 };
+    });
+    host.answer("decide", ACK);
+    host.push("review", review("seen"));
+    const user = decide(host, "seen");
+    expect(await screen.findByText(/Nothing to send/)).toBeTruthy();
+    expect(button("Request changes").hasAttribute("disabled")).toBe(true);
+    await user.type(screen.getByRole("textbox", { name: "Note" }), "fix");
+    expect((await screen.findByLabelText("Feedback preview")).textContent).toBe("fix\n\n- a.rs:1: x\n");
+    await user.click(button("Request changes"));
+    expect(host.inputs("decide")).toEqual([sent("seen", "RequestChanges", "fix")]);
+  });
+
+  it("asks for the preview again when the drafts may have changed", async () => {
+    const host = fakeHost();
+    let text = "one";
+    host.answer("preview_feedback", () => ({ text, comments: 1 }));
+    host.push("review", review("seen", { drafts: 1 }));
+    decide(host, "seen");
+    await screen.findByText("one");
+    text = "one and two";
+    act(() => {
+      host.push("review", review("seen", { drafts: 2 }));
+    });
+    expect(await screen.findByText("one and two")).toBeTruthy();
+  });
+
+  it("shows what stays open, approves, and merges only in a second step", async () => {
+    const host = fakeHost();
+    host.answer("decide", ACK);
+    host.answer("merge", () => ({ job, run: "m" }));
+    host.push("review", review("seen", { drafts: 3 }));
+    const user = decide(host, "seen");
+    await user.click(screen.getByRole("radio", { name: /Approve/ }));
+    expect(screen.getByText("Checks: 1 open")).toBeTruthy();
+    expect(screen.getByText("1 comment not addressed")).toBeTruthy();
+    expect(screen.getByText(/drafts \(3\) will not be sent/)).toBeTruthy();
+    await user.click(button("Approve this snapshot"));
+    expect(host.inputs("decide")).toEqual([sent("seen", "Approve", "")]);
+    expect(host.inputs("merge")).toEqual([]);
+
+    act(() => {
+      host.push("review", review("seen", { state: { kind: "Approved" }, can_merge: true }));
+    });
+    await user.click(button("Merge"));
+    expect(host.inputs("merge")).toEqual([{ job, tree: "seen" }]);
+  });
+
+  it("offers no merge the host would refuse", () => {
+    const host = fakeHost();
+    host.push("review", review("seen", { state: { kind: "Approved" }, can_merge: false }));
+    decide(host, "seen");
+    expect(button("Merge").hasAttribute("disabled")).toBe(true);
+  });
+
+  it("explains a head that moved just before the verdict arrived", async () => {
+    const host = fakeHost();
+    // The host's own error, as a transport rejects with it.
+    host.answer("decide", () => Promise.reject(Object.assign(new Error(), { kind: "StaleHead", head: "newer" })));
+    host.push("review", review("seen"));
+    const user = decide(host, "seen");
+    await user.click(screen.getByRole("radio", { name: /Approve/ }));
+    await user.click(button("Approve this snapshot"));
+    expect((await screen.findByRole("alert")).textContent).toContain("Nothing was recorded");
+  });
+
+  it("can only abandon a job without a snapshot", async () => {
+    const host = fakeHost();
+    host.answer("decide", ACK);
+    host.push("review", review(null, { headline: null, agenda: [] }));
+    const user = decide(host, null);
+    expect(screen.getByRole("radio", { name: /Approve/ }).hasAttribute("disabled")).toBe(true);
+    await user.click(button("Abandon this job"));
+    expect(host.inputs("decide")).toEqual([sent(null, "Abandon", "")]);
+  });
+});
+
+describe("Checks", () => {
+  const check: CheckCard = {
+    run: "c1",
+    target: { kind: "Tla", spec: "specs/Lease.tla", config: null },
+    engine: "JavaTlc",
+    tree: "t",
+    applicability: { kind: "Current" },
+    verdict: { kind: "Refuted", summary: "Invariant Tracked is violated.", trace: ["1: <Initial predicate>", "2: <Start>"] },
+    evidence: [],
+    preview_url: null,
+  };
+
+  it("shows the whole counterexample in order", () => {
+    const host = fakeHost();
+    host.push("review", review("t", { checks: [check] }));
+    show(host, { screen: "checks", job });
+    const result = screen.getByRole("article", { name: "Refuted: specs/Lease.tla" });
+    expect(within(result).getByText("Invariant Tracked is violated.")).toBeTruthy();
+    expect(within(result).getAllByRole("listitem").map((s) => s.textContent)).toEqual(["1: <Initial predicate>", "2: <Start>"]);
+  });
+
+  it("requests the check as typed, leaving out what is empty", async () => {
+    const host = fakeHost();
+    host.answer("request_check", () => ({ job, run: "c2" }));
+    host.push("review", review("t"));
+    const user = show(host, { screen: "checks", job });
+    await user.type(screen.getByRole("textbox", { name: "Spec" }), "a.tla");
+    await user.click(button("Check the latest snapshot"));
+    await user.click(button("Lean"));
+    await user.type(screen.getByRole("textbox", { name: "Lean project" }), "proofs");
+    await user.type(screen.getByRole("textbox", { name: /Files/ }), "A.lean{enter}{enter} B.lean ");
+    await user.click(button("Check the latest snapshot"));
+    expect(host.inputs("request_check")).toMatchObject([
+      { job, check: { kind: "Tla", spec: "a.tla", config: null, engine: "JavaTlc", workers: null } },
+      { job, check: { kind: "Lean", root: "proofs", files: ["A.lean", "B.lean"] } },
+    ]);
+  });
+});
+
+describe("Timeline", () => {
+  it("ends at the job's last activity, moves back, and asks for windows when zoomed", async () => {
+    const host = fakeHost();
+    host.answer("timeline", () => ({ items: [], buckets: [{ start_ms: 0, width: "M15", tool_calls: 6, tool_errors: 1, summary: "It went well." }] }));
+    host.push("job", pulse({ updated_ms: 100_000_000 }));
+    const user = show(host, { screen: "timeline", job });
+    const span = 90 * 60_000;
+    const to_ms = 100_000_001;
+    expect(host.inputs("timeline")).toEqual([{ job, from_ms: to_ms - span, to_ms, bucket: null }]);
+    await user.click(button("Earlier"));
+    expect(host.inputs("timeline").at(-1)).toEqual({ job, from_ms: to_ms - 2 * span, to_ms: to_ms - span, bucket: null });
+    await user.click(button("Later"));
+    await user.click(button("15 min"));
+    expect(host.inputs("timeline").at(-1)).toMatchObject({ to_ms, bucket: "M15" });
+    expect(await screen.findByText("It went well.")).toBeTruthy();
+    expect(screen.getByText(/A summary can be wrong/)).toBeTruthy();
+  });
+});
+
+describe("Raw log", () => {
+  const record = (fact: string, text: string) => ({
+    fact,
+    source: "s1",
+    format: "Json",
+    stamp: "1",
+    text,
+    is_utf8: true,
+    repeat: false,
+    reading: { read: text },
+  });
+
+  it("shows stored text as it is, and reads on from where the page ended", async () => {
+    const host = fakeHost();
+    host.answer("raw", (input) =>
+      (input as { around_fact: string }).around_fact === "f1"
+        ? { records: [record("f1", '{"a":  1}\n')], next: "f2" }
+        : { records: [record("f2", "<b>two</b>")], next: null },
+    );
+    const user = show(host, { screen: "raw", job, fact: "f1", source: null });
+    const first = await screen.findByRole("article", { name: "Record f1" });
+    expect(first.textContent).toContain('{"a":  1}\n');
+    await user.click(button("Load more"));
+    expect((await screen.findByRole("article", { name: "Record f2" })).textContent).toContain("<b>two</b>");
+    expect(host.inputs("raw")).toEqual([
+      { job, source: null, around_fact: "f1", limit: 50 },
+      { job, source: "s1", around_fact: "f2", limit: 50 },
+    ]);
+  });
+
+  it("asks for nothing until there is a place to start", () => {
+    const host = fakeHost();
+    host.push("review", review("t", { window: ["f9"] }));
+    show(host, { screen: "raw", job, fact: null, source: null });
+    expect(host.inputs("raw")).toEqual([]);
+    expect(screen.getByRole("link", { name: /edits that made/ }).getAttribute("href")).toBe("#/jobs/j1/raw/fact/f9");
+  });
+});
+
+describe("Assets", () => {
+  it("shows large counts exactly and links evidence to its record", async () => {
+    const host = fakeHost();
+    const row = { key: "opus", runs: 2, prompts: "1", tool_calls: "2", tool_errors: "0", output_tokens: "999", human_inputs: "0" };
+    host.answer("stats", () => ({ period_from_ms: 0, period_to_ms: 1, exact: false, rows: [{ ...row, input_tokens: "9007199254740993" }] }));
+    host.answer("candidates", () => ({
+      candidates: [{ id: "c", name: "record-first", description: "d", why: "w", body: "b", evidence: ["j9/src-1:7.0"] }],
+    }));
+    host.answer("accept_candidate", () => ({ job: "", run: "w" }));
+    const user = show(host, { screen: "assets" });
+    expect(await screen.findByText("9,007,199,254,740,993")).toBeTruthy();
+    expect(screen.getByText(/Only the whole hours/)).toBeTruthy();
+    expect((await screen.findByRole("link", { name: "j9/src-1:7.0" })).getAttribute("href")).toBe("#/jobs/j9/raw/fact/src-1%3A7.0");
+
+    const target = screen.getByRole("textbox", { name: /Skills directory/ });
+    await user.type(target, "skills");
+    expect(button("Write skill").hasAttribute("disabled")).toBe(true);
+    await user.clear(target);
+    await user.type(target, "/skills");
+    await user.click(button("Write skill"));
+    expect(host.inputs("accept_candidate")).toEqual([expect.objectContaining({ candidate: "c", name: "record-first", body: "b", target: "/skills" })]);
+  });
+});
+
+describe("New job", () => {
+  it("starts one job per agent, then opens Glance", async () => {
+    const host = fakeHost();
+    host.answer("start_jobs", () => ({ jobs: ["a", "b"] }));
+    const user = show(host, { screen: "new" });
+    await user.type(screen.getByRole("textbox", { name: "Title" }), "retry");
+    await user.type(screen.getByRole("textbox", { name: "Prompt" }), "add retry");
+    await user.type(screen.getByRole("textbox", { name: "Repository" }), "/repo");
+    await user.click(button("Add an agent"));
+    await user.click(button("Start 2 jobs"));
+    expect(host.inputs("start_jobs")).toEqual([
+      expect.objectContaining({
+        title: "retry",
+        prompt: "add retry",
+        repo: "/repo",
+        base: null,
+        agents: [
+          { agent: "Claude", model: null },
+          { agent: "Codex", model: null },
+        ],
+      }),
+    ]);
+    expect(window.location.hash).toBe("#/");
+  });
+
+  it("imports a session and opens its job", async () => {
+    const host = fakeHost();
+    host.answer("import", () => ({ job: "j7", run: "r" }));
+    const user = show(host, { screen: "new" });
+    await user.click(button("Import a session"));
+    await user.type(screen.getByRole("textbox", { name: "Transcript file" }), "/s.jsonl");
+    await user.type(screen.getByRole("textbox", { name: /Repository/ }), "/repo");
+    await user.click(button("Import session"));
+    expect(host.inputs("import")).toEqual([{ transcript: "/s.jsonl", agent: "Claude", repo: "/repo", title: null }]);
+    expect(window.location.hash).toBe("#/jobs/j7/job");
+  });
+});
