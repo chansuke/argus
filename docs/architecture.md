@@ -14,7 +14,9 @@ argus is a std-only Rust workspace plus a TypeScript UI. See
 | `argus-host` | The one process that owns a store: runs, git, PTYs, tailers, subscriptions | all of the above |
 | `argus-cli` | The `argus` command, a client of the API like the apps | `argus-json`, `argus-api` |
 
-`argus-app` (Tauri) is outside the workspace because it needs crates.io. The
+`argus-app` (Tauri) is outside the workspace because it needs crates.io. It
+runs the host inside the window, with the settings `argusd` reads, so only one
+of the two can run on a store. The
 architecture test reads `Cargo.lock` and fails on any other edge or on a
 third-party crate in the workspace.
 
@@ -43,6 +45,22 @@ instead of the check: move what both need down, or let the caller pass it in.
 For example, `Window` lives in `period` so that events can name it, and
 `summary_prompt` lives in `policy`, which reads the timeline, instead of in
 `adapters::llm`.
+
+## The UI
+
+`ui/` is a pnpm workspace. View logic that both apps need is in
+`@argus/client`, so they word and guard the same state the same way.
+
+| Package | Holds |
+|---|---|
+| `packages/argus-client` | The generated API, the two transports, labels, and the hooks: `useReview` keeps the snapshot being read, `usePermissionCall` finds the call a prompt is about, and `useCommand` reuses a request id on a retry |
+| `apps/desktop` | The React screens in the Tauri window. `src/route.ts` lists every address |
+| `apps/mobile` | The Expo screens. `src/session.tsx` holds the pairing and the connection |
+
+To run the desktop app: `cd crates/argus-app`, then `cargo tauri dev`. To work
+on its screens in a browser, run `argusd` with a loopback phone listener, then
+`pnpm dev` in `ui/apps/desktop` with `VITE_ARGUS_URL` and `VITE_ARGUS_TOKEN`
+set. `pnpm start` in `ui/apps/mobile` starts the phone app.
 
 ## Wrappers in argus-host
 
