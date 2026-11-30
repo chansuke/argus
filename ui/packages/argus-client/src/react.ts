@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ApiError, Attention, ReviewScreen } from "./gen/api";
 import type { Client } from "./index";
-import { lastToolCall, readable, toApiError } from "./labels";
+import { toApiError } from "./labels";
 import { RequestIds } from "./request-ids";
 
 /** A value from the host. A screen can only reach `value` once it has arrived. */
@@ -103,29 +103,6 @@ export function useQuery<I, O>(op: (input: I) => Promise<O>, input: I | null): {
 }
 
 export type PermissionAsk = Extract<Attention, { kind: "AwaitingPermission" }>;
-
-/** How far back the tool call behind a permission prompt is looked for. */
-const LOOK_BACK_MS = 10 * 60_000;
-
-/**
- * The last tool call the agent recorded before its permission prompt, with everything it
- * would do (`record`). The prompt itself says only which tool it is for. `null`: argus has
- * no such record, so the human must look at the agent's terminal.
- */
-export function usePermissionCall(
-  api: Pick<Client, "timeline" | "raw">,
-  job: string,
-  ask: PermissionAsk,
-): Live<{ fact: string; title: string; record: string } | null> {
-  const around = useQuery(api.timeline, { job, from_ms: ask.since_ms - LOOK_BACK_MS, to_ms: ask.since_ms + 1, bucket: null }).live;
-  const call = around.kind === "ready" ? lastToolCall(around.value.items, ask.run, ask.since_ms) : undefined;
-  const raw = useQuery(api.raw, call === undefined ? null : { job, source: null, around_fact: call.fact, limit: 1 }).live;
-  if (around.kind !== "ready") return around;
-  if (call === undefined) return { kind: "ready", value: null };
-  if (raw.kind !== "ready") return raw;
-  const record = raw.value.records[0];
-  return { kind: "ready", value: record === undefined ? null : { fact: call.fact, title: call.title, record: readable(record.text) } };
-}
 
 export interface Command {
   /**

@@ -11,13 +11,16 @@ import {
   type Ack,
   type AgentNow,
   type JobDetail as Detail,
+  permissionNote,
+  permissionWait,
+  readable,
   type PermissionAnswer,
   type PlanRow,
   type TaskStatus,
 } from "@argus/client";
-import { useCommand, useNow, usePermissionCall, useSubscription, type PermissionAsk } from "@argus/client/react";
+import { useCommand, useNow, useSubscription, type PermissionAsk } from "@argus/client/react";
 import { useApi } from "../api";
-import { ConfirmButton, ErrorNote, Field, JobPage, Loaded, RawLink, Status } from "../parts";
+import { ConfirmButton, ErrorNote, Field, JobPage, Loaded, Status } from "../parts";
 import { href } from "../route";
 
 export function JobDetail({ job }: { job: string }) {
@@ -93,7 +96,7 @@ function PermissionPanel({ job, ask, agent, now }: { job: string; ask: Permissio
   const api = useApi();
   const command = useCommand();
   const [sent, setSent] = useState<Ack | null>(null);
-  const call = usePermissionCall(api, job, ask);
+  const wait = permissionWait(agent, ask.since_ms);
   const answer = async (answer: PermissionAnswer) => {
     const ack = await command.run([ask, answer], () => api.answer_permission({ job, run: ask.run, since_ms: ask.since_ms, answer }));
     if (ack !== undefined) setSent(ack);
@@ -101,26 +104,14 @@ function PermissionPanel({ job, ask, agent, now }: { job: string; ask: Permissio
   return (
     <section aria-labelledby="permission" className="panel alarm">
       <h2 id="permission">
-        {agent === undefined ? "The agent" : agentName(agent)} needs permission · {age(ask.since_ms, now)}
+        {agent === undefined ? "The agent" : agentName(agent)} {wait?.tool == null ? "needs permission" : `wants to use ${wait.tool}`} · {age(ask.since_ms, now)}
       </h2>
-      {agent?.activity.kind === "AwaitingHuman" && <p>{agent.activity.permission}</p>}
-      <Loaded live={call}>
-        {(found) =>
-          found === null ? (
-            <p className="soft">argus has no record of the call. Check the agent&apos;s terminal before you allow it.</p>
-          ) : (
-            <div className="stack tight">
-              <span className="soft small">Last recorded tool call: {found.title}. Check that it is the one being asked about.</span>
-              <pre className="code call" aria-label="Recorded tool call">
-                {found.record}
-              </pre>
-              <RawLink job={job} fact={found.fact}>
-                See it in the raw log
-              </RawLink>
-            </div>
-          )
-        }
-      </Loaded>
+      {wait?.input != null && (
+        <pre className="code call" aria-label="What it asks to do">
+          {readable(wait.input)}
+        </pre>
+      )}
+      {wait !== null && permissionNote(wait) !== null && <p className="soft">{permissionNote(wait)}</p>}
       {sent !== null ? (
         <p role="status">{answeredText(sent)}</p>
       ) : (
@@ -128,10 +119,12 @@ function PermissionPanel({ job, ask, agent, now }: { job: string; ask: Permissio
           <button type="button" disabled={command.busy} onClick={() => void answer("Deny")}>
             Deny
           </button>
-          <button type="button" className="main" disabled={command.busy} onClick={() => void answer("Allow")}>
-            Allow once
-          </button>
-          <span className="soft small grow">To always allow this, answer in Claude&apos;s terminal. argus can&apos;t send that answer yet.</span>
+          {wait?.can_allow === true && (
+            <button type="button" className="main" disabled={command.busy} onClick={() => void answer("Allow")}>
+              Allow once
+            </button>
+          )}
+          <span className="soft small grow">Deny stops the agent. It then waits for you to say what to do instead.</span>
         </div>
       )}
       <ErrorNote error={command.error} />
@@ -144,7 +137,7 @@ function AgentPanel({ job, agent, now }: { job: string; agent: AgentNow; now: nu
   const input = useCommand();
   const cancel = useCommand();
   const [text, setText] = useState("");
-  const asksPermission = agent.activity.kind === "AwaitingHuman" && agent.activity.permission !== null;
+  const asksPermission = agent.activity.kind === "AwaitingHuman" && agent.activity.wait.kind === "Permission";
   const { run } = agent;
   return (
     <section className="panel" aria-label={agentName(agent)}>
