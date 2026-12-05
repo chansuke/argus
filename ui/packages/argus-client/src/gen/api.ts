@@ -147,11 +147,37 @@ export type CheckVerdict =
   | { kind: "ToolError"; summary: string; }
   | { kind: "Cancelled"; };
 
+export interface Clip {
+  text: string;
+  more: number;
+}
+
 export interface Comment {
   id: string;
   at_ms: number;
   body: string;
   draft: boolean;
+}
+
+export interface ConversationEntry {
+  fact: string;
+  cursor: string;
+  run: string;
+  at_ms: number;
+  sidechain: boolean;
+  said: Said;
+}
+
+export interface ConversationPage {
+  entries: Array<ConversationEntry>;
+  earlier: boolean;
+  total: number;
+}
+
+export interface ConversationQuery {
+  job: string;
+  before: string | null;
+  limit: number;
 }
 
 export interface Decide {
@@ -488,6 +514,19 @@ export interface RunRefs {
   runs: Array<RunRef>;
 }
 
+export type Said =
+  | { kind: "Prompt"; text: Clip; }
+  | { kind: "Reply"; text: Clip; model: string | null; }
+  | { kind: "Thinking"; text: Clip; }
+  | { kind: "ToolCall"; call: string; name: string; input: Clip; result: ToolOutput | null; }
+  | { kind: "ToolResult"; call: string; output: ToolOutput; }
+  | { kind: "Permission"; tool: string | null; input: Clip | null; }
+  | { kind: "Interrupted"; }
+  | { kind: "TurnEnded"; stop_reason: string | null; }
+  | { kind: "Result"; text: Clip; ok: boolean; }
+  | { kind: "Typed"; by: Typist; text: string; }
+  | { kind: "Unreadable"; what: string; };
+
 export interface SendInput {
   request_id: string;
   job: string;
@@ -602,6 +641,15 @@ export interface TimelineQuery {
   bucket: Bucket | null;
 }
 
+export interface ToolOutput {
+  fact: string;
+  at_ms: number;
+  ok: boolean;
+  output: Clip;
+}
+
+export type Typist = "Human" | "Host";
+
 export type Verdict = "Approve" | "RequestChanges" | "Abandon";
 
 export type Wait =
@@ -614,6 +662,7 @@ export const OPS = {
   job: { kind: "subscribe", access: "Human" },
   timeline: { kind: "query", access: "Human" },
   raw: { kind: "query", access: "Human" },
+  conversation: { kind: "subscribe", access: "Human" },
   review: { kind: "subscribe", access: "Human" },
   presets: { kind: "query", access: "Human" },
   request_review: { kind: "command", access: "Agent" },
@@ -647,6 +696,7 @@ export interface ArgusApi {
   job: (input: JobRef, onValue: (value: JobPulse) => void, onError?: (error: unknown) => void) => () => void;
   timeline: (input: TimelineQuery) => Promise<TimelinePage>;
   raw: (input: RawQuery) => Promise<RawPage>;
+  conversation: (input: ConversationQuery, onValue: (value: ConversationPage) => void, onError?: (error: unknown) => void) => () => void;
   review: (input: JobRef, onValue: (value: ReviewScreen) => void, onError?: (error: unknown) => void) => () => void;
   presets: (input: Empty) => Promise<Presets>;
   request_review: (input: RequestReview) => Promise<RunRefs>;
