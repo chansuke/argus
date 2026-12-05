@@ -15,4 +15,5 @@
 | 2026-11-18 | A damaged log is cut at its first bad frame, but the cut-off bytes are first copied to `<actor>.alog.torn-<offset>`, so the host still starts and nothing is lost. |
 | 2026-11-30 | A verdict is for the snapshot the human read. A newer one never replaces it on screen, and its tree is in the verdict screen's address. |
 | 2026-11-30 | A permission prompt shows the call that Claude's `PermissionRequest` hook reports. Allow is offered only when that call is surely the one on screen and its key is known. Deny always is. |
+| 2026-12-05 | The agents' own words are a screen of their own (Conversation), and the job screen and the phone show the latest of them. Built in code; not yet on the design canvas. |
 | 2026-11-18 | Stay on Tauri; revisit react-native-gpui when it leaves alpha (see RATIONALE open questions). |
