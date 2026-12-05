@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useRouter, type Href } from "expo-router";
 import { Pressable, Text, View } from "react-native";
-import { activityText, age, attentionLabel, percent, type Overview, type QueueEntry } from "@argus/client";
+import { activityText, age, attentionLabel, percent, type JobCard, type Overview, type QueueEntry } from "@argus/client";
 import { useNow, useSubscription } from "@argus/client/react";
 import { ConnectionNote } from "../src/ConnectionNote";
 import { Body, Button, Loaded, Note, Panel, Pill, Screen, styles } from "../src/parts";
@@ -9,13 +9,17 @@ import { useSession } from "../src/session";
 
 const NO_INPUT = {};
 
-/** The phone screen that answers an item; `null`: only the desktop has one. */
-function target({ job, attention }: QueueEntry): Href | null {
+/** The phone screen that answers an item. Where only the desktop can answer, the
+ * conversation shows what happened. */
+function target({ job, attention }: QueueEntry): { to: Href; answers: boolean } {
   if (attention.kind === "AwaitingPermission") {
-    return { pathname: "/jobs/[job]/permission", params: { job, run: attention.run, since: String(attention.since_ms) } };
+    return { to: { pathname: "/jobs/[job]/permission", params: { job, run: attention.run, since: String(attention.since_ms) } }, answers: true };
   }
-  return attentionLabel(attention).place === "job" ? null : { pathname: "/jobs/[job]/review", params: { job } };
+  if (attentionLabel(attention).place === "job") return { to: conversation(job), answers: false };
+  return { to: { pathname: "/jobs/[job]/review", params: { job } }, answers: true };
 }
+
+const conversation = (job: string): Href => ({ pathname: "/jobs/[job]/conversation", params: { job } });
 
 export default function Home() {
   const { api, unpair } = useSession();
@@ -62,22 +66,37 @@ function Queue({ overview, now }: { overview: Overview; now: number }) {
       ))}
       {running.length > 0 && <Note>Also running</Note>}
       {running.map((j) => (
-        <Panel key={j.job}>
-          <Body strong>{j.title}</Body>
-          {j.agents.map((a) => (
-            <Note key={a.run}>{activityText(a.activity, now)}</Note>
-          ))}
-          <Note>{j.share === null ? "No plan yet" : percent(j.share)}</Note>
-        </Panel>
+        <Running key={j.job} card={j} now={now} />
       ))}
     </>
+  );
+}
+
+function Running({ card, now }: { card: JobCard; now: number }) {
+  const router = useRouter();
+  return (
+    <Pressable
+      accessibilityRole="link"
+      accessibilityLabel={`${card.title}: what it's doing`}
+      onPress={() => {
+        router.push(conversation(card.job));
+      }}
+    >
+      <Panel>
+        <Body strong>{card.title}</Body>
+        {card.agents.map((a) => (
+          <Note key={a.run}>{activityText(a.activity, now)}</Note>
+        ))}
+        <Note>{card.share === null ? "No plan yet" : percent(card.share)}</Note>
+      </Panel>
+    </Pressable>
   );
 }
 
 function Item({ entry, now }: { entry: QueueEntry; now: number }) {
   const router = useRouter();
   const label = attentionLabel(entry.attention);
-  const to = target(entry);
+  const { to, answers } = target(entry);
   const content = (
     <Panel tone={label.tone}>
       <View style={styles.row}>
@@ -87,11 +106,10 @@ function Item({ entry, now }: { entry: QueueEntry; now: number }) {
       <Body strong>{entry.title}</Body>
       <Note>
         {label.detail}
-        {to === null && ". Open it on the desktop."}
+        {!answers && ". Answer it on the desktop; here you can see what happened."}
       </Note>
     </Panel>
   );
-  if (to === null) return content;
   return (
     <Pressable
       accessibilityRole="link"
