@@ -8,6 +8,8 @@ export interface FakeHost {
   inputs: (op: string) => unknown[];
   answer: (op: string, reply: (input: unknown) => unknown) => void;
   push: (op: string, value: unknown) => void;
+  /** Each open subscription of `op` gets its answer for its own input again. */
+  again: (op: string) => void;
 }
 
 export function fakeHost(): FakeHost {
@@ -15,6 +17,7 @@ export function fakeHost(): FakeHost {
   const answers = new Map<string, (input: unknown) => unknown>();
   const latest = new Map<string, unknown>();
   const open = new Map<string, Set<(v: unknown) => void>>();
+  const inputs = new Map<(v: unknown) => void, unknown>();
   const transport: Transport = {
     call(op, input) {
       calls.push({ op, input });
@@ -25,11 +28,15 @@ export function fakeHost(): FakeHost {
       calls.push({ op, input });
       const sinks = open.get(op) ?? new Set();
       open.set(op, sinks.add(onValue));
+      inputs.set(onValue, input);
       // An answer set for a subscription depends on its input (a page before a cursor).
       const reply = answers.get(op);
       if (reply !== undefined) onValue(reply(input));
       else if (latest.has(op)) onValue(latest.get(op));
-      return () => sinks.delete(onValue);
+      return () => {
+        sinks.delete(onValue);
+        inputs.delete(onValue);
+      };
     },
     blobUrl: (job, blob) => `fake://${job}/${blob}`,
   };
@@ -43,6 +50,11 @@ export function fakeHost(): FakeHost {
     push: (op, value) => {
       latest.set(op, value);
       for (const sink of open.get(op) ?? []) sink(value);
+    },
+    again: (op) => {
+      const reply = answers.get(op);
+      if (reply === undefined) return;
+      for (const sink of open.get(op) ?? []) sink(reply(inputs.get(sink)));
     },
   };
 }

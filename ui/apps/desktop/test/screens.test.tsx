@@ -1,7 +1,7 @@
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Attention, CheckCard, ConversationEntry, ConversationPage, ConversationQuery, PermissionWait, Said, Verdict } from "@argus/client";
+import type { Attention, CallState, CheckCard, ConversationEntry, ConversationPage, ConversationQuery, PermissionWait, Said, Verdict } from "@argus/client";
 import { App } from "../src/App";
 import { href, type Route } from "../src/route";
 import { ACK, fakeHost, overview, pulse, review, type FakeHost } from "./fake";
@@ -123,15 +123,15 @@ describe("Job", () => {
   it("shows what the agent did last, one line each, and leads to the whole conversation", () => {
     const host = fakeHost();
     host.push("job", pulse({ agents: [agentRun] }));
-    host.push("conversation", { entries: talk.slice(3), earlier: true, total: 7 });
+    host.push("conversation", { entries: talk.slice(3), earlier: true, later: false, total: 7 });
     show(host, { screen: "job", job });
-    expect(host.inputs("conversation")[0]).toEqual({ job, before: null, limit: 6 });
+    expect(host.inputs("conversation")[0]).toEqual({ job, from: null, before: null, limit: 6 });
     const latest = screen.getByRole("region", { name: "Latest" });
     const lines = within(latest).getAllByRole("article").map((a) => a.querySelector(".line")?.textContent);
     expect(lines).toEqual([
       "cargo test",
       "Asked to use Bash: git push --force",
-      "Stopped in the middle of its turn; it waits to be told what to do instead",
+      "Interrupted in the middle of its turn",
       "I stopped.",
     ]);
     expect(within(latest).getByRole("link", { name: "The whole conversation →" }).getAttribute("href")).toBe("#/jobs/j1/conversation");
@@ -164,7 +164,8 @@ describe("Job", () => {
 const clip = (text: string, more = 0) => ({ text, more });
 const said = (n: number, s: Said, over: Partial<ConversationEntry> = {}): ConversationEntry => ({
   fact: `src-1:${String(n)}.0`,
-  cursor: `${String(n)}/src-1:${String(n)}.0`,
+  // Zero-padded, so cursors sort as the host's do.
+  cursor: `${String(n).padStart(4, "0")}/src-1:${String(n)}.0`,
   run: "r",
   at_ms: n,
   sidechain: false,
@@ -172,7 +173,7 @@ const said = (n: number, s: Said, over: Partial<ConversationEntry> = {}): Conver
   ...over,
 });
 const talk: ConversationEntry[] = [
-  said(1, { kind: "Typed", by: "Host", text: "\x1b[B\r" }),
+  said(1, { kind: "Typed", by: "Host", text: clip("\x1b[B\r"), utf8: true }),
   said(2, { kind: "Prompt", text: clip("Fix the retry") }),
   said(3, { kind: "Thinking", text: clip("Look at the lease first") }),
   said(4, {
@@ -180,7 +181,7 @@ const talk: ConversationEntry[] = [
     call: "t1",
     name: "Bash",
     input: clip('{"command":"cargo test","description":"run tests"}'),
-    result: { fact: "src-1:5.0", at_ms: 1404, ok: false, output: clip("test lease ... FAILED", 1200) },
+    state: { kind: "Done", output: { fact: "src-1:5.0", at_ms: 1404, ok: false, output: clip("test lease ... FAILED", 1200) } },
   }),
   said(6, { kind: "Permission", tool: "Bash", input: clip('{"command":"git push --force"}') }),
   said(7, { kind: "Interrupted" }),
@@ -193,14 +194,29 @@ const agentRun = {
   activity: { kind: "AwaitingHuman" as const, since_ms: 8, wait: { kind: "Interrupted" as const } },
   calls_since_plan_change: 1,
 };
+/** Pages `list` as the host does. */
+const pager = (list: () => ConversationEntry[]) => (input: unknown): ConversationPage => {
+  const q = input as ConversationQuery;
+  const all = list();
+  const inside = all.filter((e) => (q.from === null || e.cursor >= q.from) && (q.before === null || e.cursor < q.before));
+  const picked = q.from === null ? inside.slice(-q.limit) : inside.slice(0, q.limit);
+  const first = picked[0];
+  return {
+    entries: picked,
+    earlier: first !== undefined && all.some((e) => e.cursor < first.cursor),
+    later: q.from !== null && inside.length > q.limit,
+    total: all.length,
+  };
+};
+const kinds = () => screen.getAllByRole("article").map((a) => a.className.split(" ")[1]);
 
 describe("Conversation", () => {
-  it("shows every entry in the agent's own words, each call with its result", async () => {
+  it("shows every entry in the agent's own words, each call with how it ended", async () => {
     const host = fakeHost();
-    host.push("conversation", { entries: talk, earlier: false, total: 7 } satisfies ConversationPage);
+    host.answer("conversation", pager(() => talk));
     host.push("job", pulse({ agents: [agentRun] }));
     const user = show(host, { screen: "conversation", job });
-    expect(host.inputs("conversation")[0]).toEqual({ job, before: null, limit: 60 });
+    expect(host.inputs("conversation")[0]).toEqual({ job, from: null, before: null, limit: 60 });
     const all = screen.getAllByRole("article");
     expect(all).toHaveLength(7);
     const entries = (i: number) => {
@@ -218,52 +234,65 @@ describe("Conversation", () => {
     expect(within(call).getByText("test lease ... FAILED")).toBeTruthy();
     expect(within(call).getByText("1,200 more characters are in the raw log.")).toBeTruthy();
     expect(within(call).getByRole("link", { name: "Raw →" }).getAttribute("href")).toBe("#/jobs/j1/raw/fact/src-1%3A4.0");
+    // The rest of a cut output is in the result's own record, which may be in another log.
+    expect(within(call).getByRole("link", { name: "Output in the raw log →" }).getAttribute("href")).toBe("#/jobs/j1/raw/fact/src-1%3A5.0");
     expect(within(entries(4)).getByText("Asked to use Bash: git push --force")).toBeTruthy();
     // A reply is the agent's, named as the job screen names it, with every line kept.
     expect(within(entries(6)).getByText("claude:opus")).toBeTruthy();
     expect(entries(6).querySelector(".pre")?.textContent).toBe("I stopped.\nTell me what to do.");
 
     await user.click(button("Messages only"));
-    const kept = screen.getAllByRole("article").map((a) => a.className.split(" ")[1]);
-    expect(kept).toEqual(["Typed", "Prompt", "Permission", "Interrupted", "Reply"]);
+    expect(kinds()).toEqual(["Typed", "Prompt", "Permission", "Interrupted", "Reply"]);
   });
 
-  it("reads earlier entries from before the first one shown, and shows them first", async () => {
+  it("never calls a call running once its run ended, and says when its result does not read", () => {
     const host = fakeHost();
-    host.answer("conversation", (input) => {
-      const q = input as ConversationQuery;
-      return q.before === null
-        ? { entries: talk.slice(4), earlier: true, total: 7 }
-        : { entries: talk.slice(0, 4), earlier: false, total: 7 };
-    });
-    const user = show(host, { screen: "conversation", job });
-    expect(screen.getAllByRole("article")).toHaveLength(3);
-    await user.click(button("Show earlier entries"));
-    expect(host.inputs("conversation")).toContainEqual({ job, before: "6/src-1:6.0", limit: 100 });
-    expect(screen.getAllByRole("article").map((a) => a.className.split(" ")[1])).toEqual(["Typed", "Prompt", "Thinking", "ToolCall", "Permission", "Interrupted", "Reply"]);
+    const call = (n: number, state: CallState) => said(n, { kind: "ToolCall", call: `t${String(n)}`, name: "Bash", input: clip('{"command":"sleep 99"}'), state });
+    host.answer("conversation", pager(() => [call(1, { kind: "NoResult", at_ms: 9 }), call(2, { kind: "Unreadable", fact: "src-2:3.0", what: "its log was removed" })]));
+    show(host, { screen: "conversation", job });
+    const [ended, gone] = screen.getAllByRole("article");
+    expect(ended && within(ended).getByText("no result · its run ended")).toBeTruthy();
+    expect(gone && within(gone).getByText("result unreadable")).toBeTruthy();
+    expect(gone && within(gone).getByRole("link", { name: "Result in the raw log →" }).getAttribute("href")).toBe("#/jobs/j1/raw/fact/src-2%3A3.0");
+  });
+
+  it("shows a new entry as it comes", () => {
+    const host = fakeHost();
+    let list = talk;
+    host.answer("conversation", pager(() => list));
+    show(host, { screen: "conversation", job });
+    expect(screen.getAllByRole("article")).toHaveLength(7);
     expect(screen.queryByRole("button", { name: "Show earlier entries" })).toBeNull();
+    list = [...talk, said(9, { kind: "Reply", text: clip("Done."), model: null })];
+    act(() => {
+      host.again("conversation");
+    });
+    expect(kinds()).toEqual(["Typed", "Prompt", "Thinking", "ToolCall", "Permission", "Interrupted", "Reply", "Reply"]);
   });
 
   it("offers a jump to the newest entry only when a newer one came while reading above", async () => {
     const host = fakeHost();
-    let newest = talk.slice(4);
-    host.answer("conversation", (input) =>
-      (input as ConversationQuery).before === null ? { entries: newest, earlier: true, total: 7 } : { entries: talk.slice(0, 4), earlier: false, total: 7 },
-    );
+    const many = Array.from({ length: 70 }, (_, i) => said(i + 1, { kind: "Reply", text: clip(`r${String(i + 1)}`), model: null }));
+    let list = many;
+    host.answer("conversation", pager(() => list));
     const user = show(host, { screen: "conversation", job });
+    expect(screen.getAllByRole("article")).toHaveLength(60);
     // The reader scrolls up, away from the end.
     Object.defineProperty(document.documentElement, "scrollHeight", { configurable: true, value: 5000 });
     act(() => {
       window.dispatchEvent(new Event("scroll"));
     });
     await user.click(button("Show earlier entries"));
-    expect(screen.getAllByRole("article")).toHaveLength(7);
+    expect(host.inputs("conversation")).toContainEqual({ job, from: null, before: many[10]?.cursor, limit: 100 });
+    expect(screen.getAllByRole("article")).toHaveLength(70);
+    expect(screen.queryByRole("button", { name: "Show earlier entries" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Jump to the newest" })).toBeNull();
 
-    newest = [...talk.slice(4), said(9, { kind: "Reply", text: clip("Done."), model: null })];
+    list = [...many, said(71, { kind: "Reply", text: clip("Done."), model: null })];
     act(() => {
-      host.push("conversation", { entries: newest, earlier: true, total: 8 });
+      host.again("conversation");
     });
+    expect(screen.getAllByRole("article")).toHaveLength(71);
     expect(button("Jump to the newest")).toBeTruthy();
     Reflect.deleteProperty(document.documentElement, "scrollHeight");
   });

@@ -1,6 +1,6 @@
 // How the screens word a conversation: what the agents said, thought, called, and were
 // told. Pure, like `labels`: the desktop and the phone say the same thing the same way.
-import type { Clip, ConversationEntry, Said, ToolOutput } from "./gen/api";
+import type { CallState, Clip, Said } from "./gen/api";
 import type { Label } from "./labels";
 
 /** Who an entry is from, as a short tag, and how much it stands out. */
@@ -13,7 +13,7 @@ export function saidLabel(said: Said): Label {
     case "Thinking":
       return { text: "Thinking", tone: "plain" };
     case "ToolCall":
-      return { text: said.name, tone: said.result === null ? "busy" : said.result.ok ? "plain" : "bad" };
+      return { text: said.name, tone: callTone(said.state) };
     case "ToolResult":
       return { text: "Result", tone: said.output.ok ? "plain" : "bad" };
     case "Permission":
@@ -31,10 +31,32 @@ export function saidLabel(said: Said): Label {
   }
 }
 
-/** The state of a tool call: running for how long, or how it ended and how long it took. */
-export function callState(at_ms: number, result: ToolOutput | null, now: number): Label {
-  if (result === null) return { text: `running · ${span(now - at_ms)}`, tone: "busy" };
-  return { text: `${result.ok ? "done" : "failed"} · ${span(result.at_ms - at_ms)}`, tone: result.ok ? "good" : "bad" };
+function callTone(state: CallState): Label["tone"] {
+  switch (state.kind) {
+    case "Running":
+      return "busy";
+    case "Done":
+      return state.output.ok ? "plain" : "bad";
+    case "NoResult":
+      return "note";
+    case "Unreadable":
+      return "bad";
+  }
+}
+
+/** The state of a tool call: running for how long, how it ended and how long it took, or
+ * that it got no result. */
+export function callState(at_ms: number, state: CallState, now: number): Label {
+  switch (state.kind) {
+    case "Running":
+      return { text: `running · ${span(now - at_ms)}`, tone: "busy" };
+    case "Done":
+      return { text: `${state.output.ok ? "done" : "failed"} · ${span(state.output.at_ms - at_ms)}`, tone: state.output.ok ? "good" : "bad" };
+    case "NoResult":
+      return { text: "no result · its run ended", tone: "note" };
+    case "Unreadable":
+      return { text: "result unreadable", tone: "bad" };
+  }
 }
 
 /** A duration: `0.4s`, `12s`, `3m 05s`, `2h 10m`. */
@@ -66,8 +88,8 @@ const KEYS: readonly (readonly [string, string])[] = [
   ["\x1b", "Esc"],
 ];
 
-/** Bytes sent into a terminal, with each key that is not a letter named: `try again ⏎`,
- * `↓ ⏎`, `Esc`. Every byte is shown; none is dropped. */
+/** Text sent into a terminal, with each key that is not a letter named: `try again ⏎`,
+ * `↓ ⏎`, `Esc`. Every character is shown; none is dropped. */
 export function keysText(text: string): string {
   const out: string[] = [];
   let word = "";
@@ -109,40 +131,39 @@ export function entryLine(said: Said): string {
     case "Permission":
       return said.tool === null ? "Asked for permission without saying for what" : `Asked to use ${said.tool}: ${callSummary(said.input?.text ?? "")}`;
     case "Interrupted":
-      return "Stopped in the middle of its turn; it waits to be told what to do instead";
+      return "Interrupted in the middle of its turn";
     case "TurnEnded":
       return said.stop_reason === null ? "Ended its turn" : `Ended its turn (${said.stop_reason})`;
     case "Typed":
-      return keysText(said.text);
+      return said.utf8 ? keysText(said.text.text) : `${keysText(said.text.text)} (some bytes were not text; the raw log has them)`;
     case "Unreadable":
       return said.what;
   }
 }
 
 /** The part of a tool's input a person looks for first: the command, the file, the
- * pattern. Falls back to the whole input on one line. Display only; the full input is
- * shown beside it. */
+ * pattern, exactly as written (a command's first line, marked when there are more). A
+ * list is shown as the JSON it is. Falls back to the whole input. The full input is shown
+ * beside it. */
 export function callSummary(input: string): string {
   let value: unknown;
   try {
     value = JSON.parse(input) as unknown;
   } catch {
-    return input.replace(/\s+/g, " ").trim();
+    return firstLine(input);
   }
   if (typeof value === "object" && value !== null && !Array.isArray(value)) {
     const fields = new Map<string, unknown>(Object.entries(value as Record<string, unknown>));
     for (const name of ["command", "cmd", "file_path", "path", "pattern", "url", "query", "description", "prompt"]) {
       const v = fields.get(name);
-      if (typeof v === "string" && v.trim() !== "") return v.replace(/\s+/g, " ").trim();
-      if (Array.isArray(v) && v.every((p) => typeof p === "string")) return v.join(" ");
+      if (typeof v === "string" && v.trim() !== "") return firstLine(v);
+      if (Array.isArray(v) && v.length > 0) return JSON.stringify(v);
     }
   }
-  return JSON.stringify(value);
+  return firstLine(JSON.stringify(value));
 }
 
-/** Older pages and the newest one as one list, oldest first. A record on both is shown
- * once, as the newest page has it (a call's result may have come since). */
-export function joinPages(older: readonly ConversationEntry[], newest: readonly ConversationEntry[]): ConversationEntry[] {
-  const fresh = new Set(newest.map((e) => e.fact));
-  return [...older.filter((e) => !fresh.has(e.fact)), ...newest];
+function firstLine(text: string): string {
+  const cut = text.indexOf("\n");
+  return cut === -1 ? text : `${text.slice(0, cut)} …`;
 }

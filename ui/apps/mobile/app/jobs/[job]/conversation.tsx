@@ -10,6 +10,7 @@ import {
   readable,
   saidLabel,
   type AgentNow,
+  type CallState,
   type ConversationEntry,
   type Said,
 } from "@argus/client";
@@ -44,11 +45,22 @@ export default function Conversation() {
           <>
             {view.earlier && <Button text={view.loadingEarlier ? "Loading…" : "Show earlier"} disabled={view.loadingEarlier} onPress={view.loadEarlier} />}
             <ErrorNote error={view.error} />
-            {view.gap && <Note>More came in while you read older entries, so some entries in between are not loaded.</Note>}
+            {view.gap && (
+              <>
+                <Note>So much came in while you read older entries that some entries in between are not shown.</Note>
+                <Button text="Start over from the newest" onPress={view.newestOnly} />
+              </>
+            )}
             {view.entries.length === 0 && <Note>Nothing yet. The agent&apos;s words appear here as it writes them.</Note>}
             {view.entries.map((entry) => (
               <Entry key={entry.fact} entry={entry} agents={card?.agents ?? []} now={now} />
             ))}
+            {view.newerHidden && (
+              <>
+                <Note>More came in than one page holds, so newer entries are not shown here.</Note>
+                <Button text="Show the newest" onPress={view.newestOnly} />
+              </>
+            )}
           </>
         )}
       </Loaded>
@@ -76,12 +88,30 @@ function Entry({ entry, agents, now }: { entry: ConversationEntry; agents: Agent
           <Text style={styles.mono}>{clock(entry.at_ms)}</Text>
           <Pill tone={label.tone}>{who}</Pill>
           {entry.sidechain && <Note>subagent</Note>}
-          {said.kind === "ToolCall" && <Pill tone={callState(entry.at_ms, said.result, now).tone}>{callState(entry.at_ms, said.result, now).text}</Pill>}
+          {said.kind === "ToolCall" && <Pill tone={callState(entry.at_ms, said.state, now).tone}>{callState(entry.at_ms, said.state, now).text}</Pill>}
         </View>
         {open ? <Whole said={said} /> : <Text numberOfLines={2} style={said.kind === "Thinking" ? styles.soft : styles.text}>{entryLine(said)}</Text>}
       </Panel>
     </Pressable>
   );
+}
+
+function Ended({ state }: { state: CallState }) {
+  switch (state.kind) {
+    case "Running":
+      return null;
+    case "NoResult":
+      return <Note>It got no result: its run ended first.</Note>;
+    case "Unreadable":
+      return <Body tone="bad">Its result does not read: {state.what}</Body>;
+    case "Done":
+      return (
+        <>
+          <Code label="Output">{state.output.output.text === "" ? "(empty)" : state.output.output.text}</Code>
+          {clipNote(state.output.output) !== null && <Note>{clipNote(state.output.output)}</Note>}
+        </>
+      );
+  }
 }
 
 function Whole({ said }: { said: Said }) {
@@ -103,21 +133,33 @@ function Whole({ said }: { said: Said }) {
       return (
         <>
           <Code label="Input">{readable(said.input.text)}</Code>
-          {said.result !== null && <Code label="Output">{said.result.output.text === "" ? "(empty)" : said.result.output.text}</Code>}
-          {said.result !== null && note(clipNote(said.result.output))}
+          {note(clipNote(said.input))}
+          <Ended state={said.state} />
         </>
       );
     case "ToolResult":
-      return <Code label="Output">{said.output.output.text}</Code>;
+      return (
+        <>
+          <Code label="Output">{said.output.output.text === "" ? "(empty)" : said.output.output.text}</Code>
+          {note(clipNote(said.output.output))}
+        </>
+      );
     case "Permission":
       return (
         <>
           <Body>{entryLine(said)}</Body>
           {said.input !== null && <Code label="What it asked to do">{readable(said.input.text)}</Code>}
+          {said.input !== null && note(clipNote(said.input))}
         </>
       );
     case "Typed":
-      return <Code label="Keys">{keysText(said.text)}</Code>;
+      return (
+        <>
+          <Code label="Keys">{keysText(said.text.text)}</Code>
+          {!said.utf8 && <Note>Some of these bytes were not text, so they show as �. The raw log has them as sent.</Note>}
+          {note(clipNote(said.text))}
+        </>
+      );
     case "Interrupted":
     case "TurnEnded":
     case "Unreadable":
