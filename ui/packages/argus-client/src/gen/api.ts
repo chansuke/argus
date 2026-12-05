@@ -101,6 +101,12 @@ export type BookmarkKind = "Idea" | "Improvement" | "Pitfall" | "Exemplar";
 
 export type Bucket = "M15" | "H1" | "H4";
 
+export type CallState =
+  | { kind: "Running"; }
+  | { kind: "Done"; output: ToolOutput; }
+  | { kind: "NoResult"; at_ms: number; }
+  | { kind: "Unreadable"; fact: string; what: string; };
+
 export interface Candidate {
   id: string;
   name: string;
@@ -171,11 +177,13 @@ export interface ConversationEntry {
 export interface ConversationPage {
   entries: Array<ConversationEntry>;
   earlier: boolean;
+  later: boolean;
   total: number;
 }
 
 export interface ConversationQuery {
   job: string;
+  from: string | null;
   before: string | null;
   limit: number;
 }
@@ -518,13 +526,13 @@ export type Said =
   | { kind: "Prompt"; text: Clip; }
   | { kind: "Reply"; text: Clip; model: string | null; }
   | { kind: "Thinking"; text: Clip; }
-  | { kind: "ToolCall"; call: string; name: string; input: Clip; result: ToolOutput | null; }
+  | { kind: "ToolCall"; call: string; name: string; input: Clip; state: CallState; }
   | { kind: "ToolResult"; call: string; output: ToolOutput; }
   | { kind: "Permission"; tool: string | null; input: Clip | null; }
   | { kind: "Interrupted"; }
   | { kind: "TurnEnded"; stop_reason: string | null; }
   | { kind: "Result"; text: Clip; ok: boolean; }
-  | { kind: "Typed"; by: Typist; text: string; }
+  | { kind: "Typed"; by: Typist; text: Clip; utf8: boolean; }
   | { kind: "Unreadable"; what: string; };
 
 export interface SendInput {

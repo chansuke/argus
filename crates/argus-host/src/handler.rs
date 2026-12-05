@@ -598,25 +598,42 @@ fn stored<'a>(frames: &'a Frames, fact: &FactId) -> Result<Stored<'a>, String> {
     }
 }
 
-fn tool_output(frames: &Frames, fact: &FactId, fallback_at: UnixMillis) -> Option<ToolOutput> {
-    let Ok(Stored::Agent(event)) = stored(frames, fact) else {
-        return None;
+/// A result's output as stored. `at` is when the view saw it written.
+fn tool_output(frames: &Frames, fact: &FactId, at: UnixMillis) -> Result<ToolOutput, String> {
+    let Stored::Agent(event) = stored(frames, fact)? else {
+        return Err("an input where a tool result was".into());
     };
     let AgentWhat::ToolResult {
         is_error, output, ..
     } = &event.what
     else {
-        return None;
+        return Err("the stored record no longer reads as a tool result".into());
     };
-    Some(ToolOutput {
+    Ok(ToolOutput {
         fact: fact.to_string(),
-        at_ms: event.at.unwrap_or(fallback_at).0,
+        at_ms: at.0,
         ok: !is_error,
         output: clip(output),
     })
 }
 
-/// An entry in the agent's own words.
+fn call_state(frames: &Frames, end: &conversation::CallEnd) -> CallState {
+    use conversation::CallEnd as E;
+    match end {
+        E::Open => CallState::Running {},
+        E::RunEnded { at } => CallState::NoResult { at_ms: at.0 },
+        E::Result { at, fact } => match tool_output(frames, fact, *at) {
+            Ok(output) => CallState::Done { output },
+            Err(what) => CallState::Unreadable {
+                fact: fact.to_string(),
+                what,
+            },
+        },
+    }
+}
+
+/// An entry in the agent's own words. Every `AgentWhat` is named, so one the view starts
+/// showing cannot fall through to `Unreadable` unnoticed.
 fn said(frames: &Frames, at: UnixMillis, fact: &FactId, entry: &conversation::Entry) -> Said {
     use conversation::EntryKind as K;
     let event = match stored(frames, fact) {
@@ -627,58 +644,65 @@ fn said(frames: &Frames, at: UnixMillis, fact: &FactId, entry: &conversation::En
                     what: "input stored where the conversation has none".into(),
                 };
             };
+            let text = String::from_utf8_lossy(bytes);
             return Said::Typed {
                 by: typist(by),
-                text: String::from_utf8_lossy(bytes).into_owned(),
+                text: clip(&text),
+                utf8: std::str::from_utf8(bytes).is_ok(),
             };
         }
         Err(what) => return Said::Unreadable { what },
     };
-    match (&event.what, &entry.kind) {
-        (AgentWhat::Prompt { text }, _) => Said::Prompt { text: clip(text) },
-        (AgentWhat::Reply { text, model }, _) => Said::Reply {
+    let mismatch = || Said::Unreadable {
+        what: format!(
+            "the stored record reads as {:?}, not as {:?}",
+            event.what, entry.kind
+        ),
+    };
+    match &event.what {
+        AgentWhat::Prompt { text } => Said::Prompt { text: clip(text) },
+        AgentWhat::Reply { text, model } => Said::Reply {
             text: clip(text),
             model: model.as_ref().map(|m| m.0.clone()),
         },
-        (AgentWhat::Thinking { text }, _) => Said::Thinking { text: clip(text) },
-        (
-            AgentWhat::ToolCall {
-                call,
-                name,
-                input_json,
-                ..
-            },
-            K::ToolCall { result },
-        ) => Said::ToolCall {
-            call: call.0.clone(),
-            name: name.0.clone(),
-            input: clip(input_json),
-            result: result.as_ref().and_then(|r| tool_output(frames, r, at)),
-        },
-        (AgentWhat::ToolResult { call, .. }, _) => match tool_output(frames, fact, at) {
-            Some(output) => Said::ToolResult {
+        AgentWhat::Thinking { text } => Said::Thinking { text: clip(text) },
+        AgentWhat::ToolCall {
+            call,
+            name,
+            input_json,
+            ..
+        } => {
+            let K::ToolCall { end } = &entry.kind else {
+                return mismatch();
+            };
+            Said::ToolCall {
+                call: call.0.clone(),
+                name: name.0.clone(),
+                input: clip(input_json),
+                state: call_state(frames, end),
+            }
+        }
+        AgentWhat::ToolResult { call, .. } => match tool_output(frames, fact, at) {
+            Ok(output) => Said::ToolResult {
                 call: call.0.clone(),
                 output,
             },
-            None => Said::Unreadable {
-                what: "a tool result that does not read".into(),
-            },
+            Err(what) => Said::Unreadable { what },
         },
-        (AgentWhat::PermissionWait { asked }, _) => Said::Permission {
+        AgentWhat::PermissionWait { asked } => Said::Permission {
             tool: asked.as_ref().map(|a| a.name.0.clone()),
             input: asked.as_ref().map(|a| clip(&a.input_json)),
         },
-        (AgentWhat::Interrupted, _) => Said::Interrupted {},
-        (AgentWhat::TurnEnded { stop_reason }, _) => Said::TurnEnded {
+        AgentWhat::Interrupted => Said::Interrupted {},
+        AgentWhat::TurnEnded { stop_reason } => Said::TurnEnded {
             stop_reason: stop_reason.clone(),
         },
-        (AgentWhat::Result { text, is_error }, _) => Said::Result {
+        AgentWhat::Result { text, is_error } => Said::Result {
             text: clip(text),
             ok: !is_error,
         },
-        (other, _) => Said::Unreadable {
-            what: format!("not conversation: {other:?}"),
-        },
+        // The view keeps none of these, so a stored record that reads as one has changed.
+        AgentWhat::Usage { .. } | AgentWhat::Plan(_) | AgentWhat::Other { .. } => mismatch(),
     }
 }
 
@@ -1312,23 +1336,25 @@ impl Handler for ApiHandler<'_> {
                 what: format!("between 1 and {CONVERSATION_PAGE_MAX}"),
             });
         }
-        let before = input
-            .before
-            .as_deref()
-            .map(parse_conversation_cursor)
-            .transpose()?;
+        let point = |c: Option<&str>| c.map(parse_conversation_cursor).transpose();
+        let from = point(input.from.as_deref())?;
+        let before = point(input.before.as_deref())?;
         let limit = usize::from(input.limit);
         let page = handle.read(&mut self.deps, move |l| {
             let view = l.views().conversation();
-            let page = view.page(before.as_ref().map(|(at, f)| (*at, f)), limit);
+            let page = view.page(
+                from.as_ref().map(|(at, f)| (*at, f)),
+                before.as_ref().map(|(at, f)| (*at, f)),
+                limit,
+            );
             let mut wanted: Vec<EventId> = Vec::new();
             for (_, fact, entry) in &page.entries {
                 wanted.push(fact.event.clone());
                 if let conversation::EntryKind::ToolCall {
-                    result: Some(result),
+                    end: conversation::CallEnd::Result { fact, .. },
                 } = &entry.kind
                 {
-                    wanted.push(result.event.clone());
+                    wanted.push(fact.event.clone());
                 }
             }
             wanted.sort();
@@ -1354,6 +1380,7 @@ impl Handler for ApiHandler<'_> {
             ConversationPage {
                 entries,
                 earlier: page.earlier,
+                later: page.later,
                 total: u32::try_from(view.len()).unwrap_or(u32::MAX),
             }
         });
@@ -3509,7 +3536,8 @@ exec cat >/dev/null
         feed_kind(&host, &job, SourceKind::ClaudeTranscript, &lines);
         let ask = |before: Option<&str>, limit: u16| {
             let before = before.map_or("null".to_owned(), |b| format!("\"{b}\""));
-            let input = format!(r#"{{"job":"{job}","before":{before},"limit":{limit}}}"#);
+            let input =
+                format!(r#"{{"job":"{job}","from":null,"before":{before},"limit":{limit}}}"#);
             call(&host, &Caller::Local, "conversation", &input).unwrap()
         };
         let entries = |page: &Json| match get(page, "entries") {
@@ -3529,7 +3557,8 @@ exec cat >/dev/null
         let tool = get(&all[2], "said");
         assert_eq!(text(tool, &["name"]), "Bash");
         assert_eq!(text(tool, &["input", "text"]), r#"{"command":"ls"}"#);
-        let result = get(tool, "result");
+        assert_eq!(text(tool, &["state", "kind"]), "Done");
+        let result = get(get(tool, "state"), "output");
         assert_eq!(get(result, "ok"), &Json::Bool(true));
         assert_eq!(text(result, &["output", "text"]), &long[..CLIP_CHARS]);
         assert_eq!(
@@ -3557,7 +3586,16 @@ exec cat >/dev/null
         let older = entries(&older);
         let kinds: Vec<&str> = older.iter().map(|e| text(e, &["said", "kind"])).collect();
         assert_eq!(kinds, ["Prompt", "Thinking", "ToolCall"]);
-        let bad = format!(r#"{{"job":"{job}","before":"nope","limit":5}}"#);
+        // From an entry on: the oldest there, so pages that meet leave nothing out.
+        let first_cursor = text(&all[0], &["cursor"]).to_owned();
+        let input = format!(r#"{{"job":"{job}","from":"{first_cursor}","before":null,"limit":2}}"#);
+        let from = call(&host, &Caller::Local, "conversation", &input).unwrap();
+        let oldest = entries(&from);
+        let kinds: Vec<&str> = oldest.iter().map(|e| text(e, &["said", "kind"])).collect();
+        assert_eq!(kinds, ["Prompt", "Thinking"]);
+        assert_eq!(get(&from, "later"), &Json::Bool(true));
+        assert_eq!(get(&from, "earlier"), &Json::Bool(false));
+        let bad = format!(r#"{{"job":"{job}","from":null,"before":"nope","limit":5}}"#);
         assert!(matches!(
             call(&host, &Caller::Local, "conversation", &bad),
             Err(ApiError::BadInput { .. })
