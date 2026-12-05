@@ -9,6 +9,7 @@ import {
   readable,
   saidLabel,
   type AgentNow,
+  type CallState,
   type Clip,
   type ConversationEntry,
   type Said,
@@ -42,7 +43,6 @@ export function Conversation({ job }: { job: string }) {
   const runs = new Set(view.entries.map((e) => e.run));
   const newest = view.live.kind === "ready" ? view.live.value : undefined;
   const total = newest?.total ?? 0;
-  const gapBefore = view.gap ? newest?.entries[0]?.fact : undefined;
   return (
     <JobPage job={job} screen="conversation">
       <header className="row">
@@ -73,18 +73,25 @@ export function Conversation({ job }: { job: string }) {
             )}
             <ErrorNote error={view.error} />
             {view.entries.length === 0 && <p className="muted">Nothing yet. The agent's words appear here as it writes them.</p>}
-            {view.entries.map((entry) => {
-              const gap = entry.fact === gapBefore && (
-                <p key={`gap:${entry.fact}`} role="note" className="row panel note">
-                  <span className="grow">More came in while you read older entries, so some entries above this line are not loaded.</span>
-                  <button type="button" onClick={view.newestOnly}>
-                    Show the newest only
-                  </button>
-                </p>
-              );
-              const shown = SHOWN[show](entry.said) && <Entry key={entry.fact} job={job} entry={entry} now={now} agents={agents} showRun={runs.size > 1} />;
-              return [gap, shown];
-            })}
+            {view.gap && (
+              <p role="note" className="row panel note">
+                <span className="grow">So much came in while you read older entries that some entries in between are not shown.</span>
+                <button type="button" onClick={view.newestOnly}>
+                  Start over from the newest
+                </button>
+              </p>
+            )}
+            {view.entries.map(
+              (entry) => SHOWN[show](entry.said) && <Entry key={entry.fact} job={job} entry={entry} now={now} agents={agents} showRun={runs.size > 1} />,
+            )}
+            {view.newerHidden && (
+              <p role="note" className="row panel note">
+                <span className="grow">More came in than one page holds, so newer entries are not shown here.</span>
+                <button type="button" onClick={view.newestOnly}>
+                  Show the newest
+                </button>
+              </p>
+            )}
             {follow.away && (
               <button type="button" className="main jump" onClick={follow.jump}>
                 Jump to the newest
@@ -145,18 +152,46 @@ export function Entry(props: { job: string; entry: ConversationEntry; now: numbe
         <Pill tone={label.tone}>{who}</Pill>
         {entry.sidechain && <span className="chip">subagent</span>}
         {showRun && <span className="chip mono">run {entry.run.slice(0, 8)}</span>}
-        {said.kind === "ToolCall" && <Status label={callState(entry.at_ms, said.result, now)} />}
+        {said.kind === "ToolCall" && <Status label={callState(entry.at_ms, said.state, now)} />}
         <span className="grow" />
         <RawLink job={job} fact={entry.fact}>
           Raw →
         </RawLink>
       </div>
-      {compact ? <p className={`line${said.kind === "Thinking" ? " soft" : ""}`}>{entryLine(said)}</p> : <Body said={said} />}
+      {compact ? <p className={`line${said.kind === "Thinking" ? " soft" : ""}`}>{entryLine(said)}</p> : <Body job={job} said={said} />}
     </article>
   );
 }
 
-function Body({ said }: { said: Said }) {
+/** How a call ended, with a way to its result's own record. */
+function Ended({ job, state }: { job: string; state: CallState }) {
+  switch (state.kind) {
+    case "Running":
+      return null;
+    case "NoResult":
+      return <p className="soft small">It got no result: its run ended first.</p>;
+    case "Unreadable":
+      return (
+        <p className="error">
+          Its result does not read: {state.what}{" "}
+          <RawLink job={job} fact={state.fact}>
+            Result in the raw log →
+          </RawLink>
+        </p>
+      );
+    case "Done":
+      return (
+        <div className="stack tight">
+          <Fold title={state.output.ok ? "Output" : "Output (error)"} clip={state.output.output} bad={!state.output.ok} />
+          <RawLink job={job} fact={state.output.fact}>
+            Output in the raw log →
+          </RawLink>
+        </div>
+      );
+  }
+}
+
+function Body({ job, said }: { job: string; said: Said }) {
   switch (said.kind) {
     case "Prompt":
     case "Reply":
@@ -169,7 +204,7 @@ function Body({ said }: { said: Said }) {
         <div className="stack tight">
           <p className="mono">{callSummary(said.input.text)}</p>
           <Fold title="Input" clip={said.input} json brief />
-          {said.result !== null && <Fold title={said.result.ok ? "Output" : "Output (error)"} clip={said.result.output} bad={!said.result.ok} />}
+          <Ended job={job} state={said.state} />
         </div>
       );
     case "ToolResult":
@@ -182,7 +217,13 @@ function Body({ said }: { said: Said }) {
         </div>
       );
     case "Typed":
-      return <p className="mono">{keysText(said.text)}</p>;
+      return (
+        <div className="stack tight">
+          <p className="mono">{keysText(said.text.text)}</p>
+          {!said.utf8 && <span className="muted small">Some of these bytes were not text, so they show as �. The raw log has them as sent.</span>}
+          {clipNote(said.text) !== null && <span className="muted small">{clipNote(said.text)}</span>}
+        </div>
+      );
     case "Interrupted":
     case "TurnEnded":
       return <p className="soft small">{entryLine(said)}</p>;

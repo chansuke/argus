@@ -101,7 +101,7 @@ function Body({ detail }: { detail: Detail }) {
 
 /** What the agents did last, live: the answer to "what is it doing now". */
 function Recent({ job, agents, now }: { job: string; agents: AgentNow[]; now: number }) {
-  const live = useSubscription(useApi().conversation, { job, before: null, limit: RECENT });
+  const live = useSubscription(useApi().conversation, { job, from: null, before: null, limit: RECENT });
   return (
     <section aria-labelledby="recent" className="panel">
       <div className="row">

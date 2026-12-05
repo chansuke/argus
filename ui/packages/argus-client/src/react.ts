@@ -1,7 +1,6 @@
 // React hooks shared by react-dom (desktop) and react-native (phone): no DOM APIs here.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ApiError, Attention, ConversationEntry, ConversationPage, ReviewScreen } from "./gen/api";
-import { joinPages } from "./conversation";
+import type { ApiError, Attention, ConversationEntry, ConversationPage, ConversationQuery, ReviewScreen } from "./gen/api";
 import type { Client } from "./index";
 import { toApiError } from "./labels";
 import { RequestIds } from "./request-ids";
@@ -103,79 +102,159 @@ export function useQuery<I, O>(op: (input: I) => Promise<O>, input: I | null): {
   return { live: state !== undefined && state.op === op && state.key === key ? state.live : LOADING, reload };
 }
 
+/** Latest values of one subscription op for several inputs at once, in the order given. A
+ * subscription opens when its input appears and closes when it goes. */
+export function useSubscriptions<I, O>(
+  op: (input: I, onValue: (v: O) => void, onError?: (e: unknown) => void) => () => void,
+  inputs: readonly I[],
+): Live<O>[] {
+  const keys = inputs.map((i) => JSON.stringify(i));
+  const joined = JSON.stringify(keys);
+  const [values, setValues] = useState<{ op: unknown; byKey: ReadonlyMap<string, Live<O>> }>({ op, byKey: new Map() });
+  useEffect(() => {
+    const wanted = JSON.parse(joined) as string[];
+    let open = true;
+    const set = (key: string, live: Live<O>) => {
+      if (!open) return;
+      setValues((v) => ({ op, byKey: new Map(v.op === op ? v.byKey : []).set(key, live) }));
+    };
+    const closes = wanted.map((key) =>
+      op(
+        JSON.parse(key) as I,
+        (value) => {
+          set(key, { kind: "ready", value });
+        },
+        (e) => {
+          set(key, { kind: "failed", error: toApiError(e) });
+        },
+      ),
+    );
+    return () => {
+      open = false;
+      for (const close of closes) close();
+    };
+  }, [op, joined]);
+  const byKey = values.op === op ? values.byKey : new Map<string, Live<O>>();
+  return keys.map((k) => byKey.get(k) ?? LOADING);
+}
+
 export interface ConversationView {
-  /** The newest page, live. */
+  /** The newest part, live; shown once it has arrived. */
   live: Live<ConversationPage>;
-  /** Everything loaded, oldest first. */
+  /** Everything loaded, oldest first, all of it live. */
   entries: ConversationEntry[];
   /** There is more before the first entry. */
   earlier: boolean;
-  /** More than a page came while older pages were read, so some entries between the
-   * older pages and the newest one are not loaded. */
+  /** Entries newer than the last one shown exist: more came than one page holds while
+   * older ones were being read. `newestOnly` shows them. */
+  newerHidden: boolean;
+  /** So many entries came in between that a loaded part no longer fits its page, so some
+   * entries inside what is shown are missing. `newestOnly` starts over. */
   gap: boolean;
   loadEarlier: () => void;
-  /** Drops the older pages: back to the newest one alone. */
+  /** Drops the older parts: back to the newest page alone. */
   newestOnly: () => void;
   loadingEarlier: boolean;
   error: ApiError | null;
 }
 
+/** The most one part of a conversation holds (the host's page limit). */
+const PART = 200;
+/** How many older entries one "earlier" reads. */
+const EARLIER = 100;
+
+interface Parts {
+  job: string;
+  /** Where the live newest part starts once older parts were read: it then holds every
+   * entry from there on, so nothing between it and them is skipped. */
+  anchor: string | null;
+  /** Older parts as `[from, before)` cursor ranges, oldest first. Each is live, so a call
+   * in one still gets its result. */
+  ranges: readonly { from: string; before: string }[];
+  /** The cursor the next older part ends before, while it is being looked up. */
+  pending: string | null;
+  error: ApiError | null;
+}
+
 /**
- * A job's conversation: the newest `size` entries live, and older pages on request. Older
- * pages are read once (they are history; the newest page carries what still changes).
+ * A job's conversation: the newest `size` entries live, and older parts on request, also
+ * live. Every request belongs to this job and this screen: switching jobs or leaving
+ * closes it.
  */
 export function useConversation(api: Pick<Client, "conversation">, job: string, size = 60): ConversationView {
-  const live = useSubscription(api.conversation, { job, before: null, limit: size });
-  const [older, setOlder] = useState<{ job: string; entries: ConversationEntry[]; earlier: boolean; anchor: string }>();
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<ApiError | null>(null);
-  const newest = live.kind === "ready" ? live.value : undefined;
-  const mine = older?.job === job ? older : undefined;
-  const first = mine?.entries[0] ?? newest?.entries[0];
-  const loadEarlier = useCallback(() => {
-    if (first === undefined || loading) return;
-    setLoading(true);
-    setError(null);
-    // The first value may come before `api.conversation` returns.
-    const sub: { done: boolean; close?: () => void } = { done: false };
-    const finish = () => {
-      sub.done = true;
-      setLoading(false);
-      sub.close?.();
+  const [state, setState] = useState<Parts>({ job, anchor: null, ranges: [], pending: null, error: null });
+  const parts: Parts = state.job === job ? state : { job, anchor: null, ranges: [], pending: null, error: null };
+  const tailInput: ConversationQuery =
+    parts.anchor === null ? { job, from: null, before: null, limit: size } : { job, from: parts.anchor, before: null, limit: PART };
+  const fresh = useSubscription(api.conversation, tailInput);
+  // Reading older parts moves where the newest part starts. Until its first value comes,
+  // the last one is still true, so the screen keeps it instead of going blank.
+  const [kept, setKept] = useState<{ job: string; page: ConversationPage }>();
+  if (fresh.kind === "ready" && (kept?.job !== job || kept.page !== fresh.value)) setKept({ job, page: fresh.value });
+  const live: Live<ConversationPage> = fresh.kind === "loading" && kept?.job === job ? { kind: "ready", value: kept.page } : fresh;
+  const rangeInputs = parts.ranges.map((r): ConversationQuery => ({ job, from: r.from, before: r.before, limit: PART }));
+  const older = useSubscriptions(api.conversation, rangeInputs);
+
+  // Looks up where the next older part starts: the oldest of the `EARLIER` entries before it.
+  const { pending } = parts;
+  useEffect(() => {
+    if (pending === null) return;
+    let done = false;
+    const finish = (change: (p: Parts) => Parts) => {
+      if (done) return;
+      done = true;
+      setState((s) => (s.job === job && s.pending === pending ? change({ ...s, pending: null }) : s));
     };
     const close = api.conversation(
-      { job, before: first.cursor, limit: 100 },
+      { job, from: null, before: pending, limit: EARLIER },
       (page) => {
-        if (sub.done) return;
-        setOlder((o) => {
-          const kept = o?.job === job ? o : undefined;
-          return { job, entries: [...page.entries, ...(kept?.entries ?? [])], earlier: page.earlier, anchor: kept?.anchor ?? first.fact };
-        });
-        finish();
+        const first = page.entries[0];
+        finish((s) =>
+          first === undefined ? s : { ...s, anchor: s.anchor ?? pending, ranges: [{ from: first.cursor, before: pending }, ...s.ranges] },
+        );
       },
       (e) => {
-        if (sub.done) return;
-        setError(toApiError(e));
-        finish();
+        finish((s) => ({ ...s, error: toApiError(e) }));
       },
     );
-    if (sub.done) close();
-    else sub.close = close;
-  }, [api, job, first, loading]);
+    return () => {
+      done = true;
+      close();
+    };
+  }, [api, job, pending]);
+
+  const tail = live.kind === "ready" ? live.value : undefined;
+  const pages = older.map((l) => (l.kind === "ready" ? l.value : undefined));
+  const seen = new Set<string>();
+  const entries: ConversationEntry[] = [];
+  for (const page of [...pages, tail]) {
+    for (const e of page?.entries ?? []) {
+      if (!seen.has(e.fact)) entries.push(e);
+      seen.add(e.fact);
+    }
+  }
+  const oldest = parts.ranges.length > 0 ? pages[0] : tail;
+  const firstCursor = parts.ranges[0]?.from ?? tail?.entries[0]?.cursor;
+  const loadEarlier = useCallback(() => {
+    if (firstCursor === undefined) return;
+    setState((s) => {
+      const p = s.job === job ? s : { job, anchor: null, ranges: [], pending: null, error: null };
+      return p.pending === null ? { ...p, pending: firstCursor, error: null } : p;
+    });
+  }, [job, firstCursor]);
   const newestOnly = useCallback(() => {
-    setOlder(undefined);
-  }, []);
-  const entries = joinPages(mine?.entries ?? [], newest?.entries ?? []);
-  const gap = mine !== undefined && newest !== undefined && newest.earlier && !newest.entries.some((e) => e.fact === mine.anchor);
+    setState({ job, anchor: null, ranges: [], pending: null, error: null });
+  }, [job]);
   return {
     live,
     entries,
-    earlier: mine !== undefined ? mine.earlier : (newest?.earlier ?? false),
-    gap,
+    earlier: oldest?.earlier ?? false,
+    newerHidden: parts.anchor !== null && tail?.later === true,
+    gap: pages.some((p) => p?.later === true),
     loadEarlier,
     newestOnly,
-    loadingEarlier: loading,
-    error,
+    loadingEarlier: parts.pending !== null || older.some((l) => l.kind === "loading"),
+    error: parts.error ?? older.map((l) => (l.kind === "failed" ? l.error : null)).find((e) => e !== null) ?? null,
   };
 }
 
