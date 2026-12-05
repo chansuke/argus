@@ -103,7 +103,7 @@ export function useQuery<I, O>(op: (input: I) => Promise<O>, input: I | null): {
 }
 
 /** Latest values of one subscription op for several inputs at once, in the order given. A
- * subscription opens when its input appears and closes when it goes. */
+ * subscription opens when its input appears and closes when it goes; the others stay. */
 export function useSubscriptions<I, O>(
   op: (input: I, onValue: (v: O) => void, onError?: (e: unknown) => void) => () => void,
   inputs: readonly I[],
@@ -111,29 +111,53 @@ export function useSubscriptions<I, O>(
   const keys = inputs.map((i) => JSON.stringify(i));
   const joined = JSON.stringify(keys);
   const [values, setValues] = useState<{ op: unknown; byKey: ReadonlyMap<string, Live<O>> }>({ op, byKey: new Map() });
+  const open = useRef<{ op: unknown; subs: Map<string, () => void> }>({ op, subs: new Map() });
   useEffect(() => {
-    const wanted = JSON.parse(joined) as string[];
-    let open = true;
-    const set = (key: string, live: Live<O>) => {
-      if (!open) return;
-      setValues((v) => ({ op, byKey: new Map(v.op === op ? v.byKey : []).set(key, live) }));
+    const wanted = new Set(JSON.parse(joined) as string[]);
+    if (open.current.op !== op) {
+      for (const close of open.current.subs.values()) close();
+      open.current = { op, subs: new Map() };
+    }
+    const { subs } = open.current;
+    const set = (key: string, live: Live<O> | null) => {
+      setValues((v) => {
+        const byKey = new Map(v.op === op ? v.byKey : []);
+        if (live === null) byKey.delete(key);
+        else byKey.set(key, live);
+        return { op, byKey };
+      });
     };
-    const closes = wanted.map((key) =>
-      op(
+    for (const [key, close] of subs) {
+      if (wanted.has(key)) continue;
+      close();
+      subs.delete(key);
+      set(key, null);
+    }
+    for (const key of wanted) {
+      if (subs.has(key)) continue;
+      let live = true;
+      const close = op(
         JSON.parse(key) as I,
         (value) => {
-          set(key, { kind: "ready", value });
+          if (live) set(key, { kind: "ready", value });
         },
         (e) => {
-          set(key, { kind: "failed", error: toApiError(e) });
+          if (live) set(key, { kind: "failed", error: toApiError(e) });
         },
-      ),
-    );
-    return () => {
-      open = false;
-      for (const close of closes) close();
-    };
+      );
+      subs.set(key, () => {
+        live = false;
+        close();
+      });
+    }
   }, [op, joined]);
+  useEffect(
+    () => () => {
+      for (const close of open.current.subs.values()) close();
+      open.current.subs.clear();
+    },
+    [],
+  );
   const byKey = values.op === op ? values.byKey : new Map<string, Live<O>>();
   return keys.map((k) => byKey.get(k) ?? LOADING);
 }
@@ -183,15 +207,23 @@ interface Parts {
  */
 export function useConversation(api: Pick<Client, "conversation">, job: string, size = 60): ConversationView {
   const [state, setState] = useState<Parts>({ job, anchor: null, ranges: [], pending: null, error: null });
+  // Another job: what was read or asked for the last one is gone, so coming back starts clean.
+  if (state.job !== job) setState({ job, anchor: null, ranges: [], pending: null, error: null });
   const parts: Parts = state.job === job ? state : { job, anchor: null, ranges: [], pending: null, error: null };
   const tailInput: ConversationQuery =
     parts.anchor === null ? { job, from: null, before: null, limit: size } : { job, from: parts.anchor, before: null, limit: PART };
   const fresh = useSubscription(api.conversation, tailInput);
   // Reading older parts moves where the newest part starts. Until its first value comes,
   // the last one is still true, so the screen keeps it instead of going blank.
-  const [kept, setKept] = useState<{ job: string; page: ConversationPage }>();
-  if (fresh.kind === "ready" && (kept?.job !== job || kept.page !== fresh.value)) setKept({ job, page: fresh.value });
-  const live: Live<ConversationPage> = fresh.kind === "loading" && kept?.job === job ? { kind: "ready", value: kept.page } : fresh;
+  // Only a page that still holds where the newest part now starts: one that moved past it
+  // would leave a hole next to the older parts.
+  const [kept, setKept] = useState<{ op: unknown; job: string; page: ConversationPage }>();
+  if (fresh.kind === "ready" && (kept?.job !== job || kept.op !== api.conversation || kept.page !== fresh.value)) {
+    setKept({ op: api.conversation, job, page: fresh.value });
+  }
+  const from = kept?.job === job && kept.op === api.conversation && fresh.kind === "loading" ? kept.page.entries.findIndex((e) => e.cursor === parts.anchor) : -1;
+  const live: Live<ConversationPage> =
+    kept !== undefined && from >= 0 ? { kind: "ready", value: { ...kept.page, entries: kept.page.entries.slice(from) } } : fresh;
   const rangeInputs = parts.ranges.map((r): ConversationQuery => ({ job, from: r.from, before: r.before, limit: PART }));
   const older = useSubscriptions(api.conversation, rangeInputs);
 
@@ -250,7 +282,7 @@ export function useConversation(api: Pick<Client, "conversation">, job: string, 
     entries,
     earlier: oldest?.earlier ?? false,
     newerHidden: parts.anchor !== null && tail?.later === true,
-    gap: pages.some((p) => p?.later === true),
+    gap: pages.some((p) => p?.later === true) || older.some((l) => l.kind === "failed"),
     loadEarlier,
     newestOnly,
     loadingEarlier: parts.pending !== null || older.some((l) => l.kind === "loading"),
