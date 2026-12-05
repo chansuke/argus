@@ -1,6 +1,6 @@
 // The design's look (docs/design/README.md) in React Native.
-import { useState, type ReactNode } from "react";
-import { Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputProps } from "react-native";
+import { useRef, useState, type ReactNode } from "react";
+import { Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type ScrollViewInstance, type TextInputProps } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { errorText, type ApiError, type Tone } from "@argus/client";
 import type { Live } from "@argus/client/react";
@@ -28,7 +28,10 @@ const TONES: Record<Tone, { fg: string; fill: string; line: string }> = {
 
 export const mono = Platform.select({ ios: "Menlo", default: "monospace" });
 
-export function Screen(props: { title: string; detail?: string; onBack?: () => void; footer?: ReactNode; children: ReactNode }) {
+/** `follow`: keep the end in view while the reader is there, as new entries arrive. */
+export function Screen(props: { title: string; detail?: string; onBack?: () => void; footer?: ReactNode; follow?: boolean; children: ReactNode }) {
+  const scroll = useRef<ScrollViewInstance>(null);
+  const atEnd = useRef(true);
   return (
     <SafeAreaView style={styles.screen}>
       <View style={styles.header}>
@@ -42,7 +45,19 @@ export function Screen(props: { title: string; detail?: string; onBack?: () => v
         </Text>
         {props.detail !== undefined && <Text style={styles.soft}>{props.detail}</Text>}
       </View>
-      <ScrollView style={styles.fill} contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
+      <ScrollView
+        ref={scroll}
+        style={styles.fill}
+        contentContainerStyle={styles.body}
+        keyboardShouldPersistTaps="handled"
+        scrollEventThrottle={100}
+        onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
+          atEnd.current = contentOffset.y + layoutMeasurement.height >= contentSize.height - 120;
+        }}
+        onContentSizeChange={() => {
+          if (props.follow === true && atEnd.current) scroll.current?.scrollToEnd({ animated: false });
+        }}
+      >
         {props.children}
       </ScrollView>
       {props.footer !== undefined && <View style={styles.footer}>{props.footer}</View>}
