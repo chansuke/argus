@@ -561,9 +561,9 @@ fn conversation_cursor(at: UnixMillis, fact: &FactId) -> String {
     format!("{}/{fact}", at.0)
 }
 
-fn parse_conversation_cursor(s: &str) -> Result<(UnixMillis, FactId), ApiError> {
+fn parse_conversation_cursor(field: &str, s: &str) -> Result<(UnixMillis, FactId), ApiError> {
     let bad = || ApiError::BadInput {
-        path: "before".into(),
+        path: field.into(),
         what: format!("not an entry cursor: {s:?}"),
     };
     let (at, fact) = s.split_once('/').ok_or_else(bad)?;
@@ -659,6 +659,9 @@ fn said(frames: &Frames, at: UnixMillis, fact: &FactId, entry: &conversation::En
             event.what, entry.kind
         ),
     };
+    if !same_kind(&event.what, &entry.kind) {
+        return mismatch();
+    }
     match &event.what {
         AgentWhat::Prompt { text } => Said::Prompt { text: clip(text) },
         AgentWhat::Reply { text, model } => Said::Reply {
@@ -703,6 +706,26 @@ fn said(frames: &Frames, at: UnixMillis, fact: &FactId, entry: &conversation::En
         },
         // The view keeps none of these, so a stored record that reads as one has changed.
         AgentWhat::Usage { .. } | AgentWhat::Plan(_) | AgentWhat::Other { .. } => mismatch(),
+    }
+}
+
+/// Whether a stored record still reads as the entry the view made of it. Both sides are
+/// named in full, so a new kind on either side must be placed here.
+fn same_kind(what: &AgentWhat, kind: &conversation::EntryKind) -> bool {
+    use conversation::EntryKind as K;
+    match kind {
+        K::Prompt => matches!(what, AgentWhat::Prompt { .. }),
+        K::Reply => matches!(what, AgentWhat::Reply { .. }),
+        K::Thinking => matches!(what, AgentWhat::Thinking { .. }),
+        K::ToolCall { .. } => matches!(what, AgentWhat::ToolCall { .. }),
+        K::ToolResult => matches!(what, AgentWhat::ToolResult { .. }),
+        K::Permission { named } => {
+            matches!(what, AgentWhat::PermissionWait { asked } if asked.is_some() == *named)
+        }
+        K::Interrupted => matches!(what, AgentWhat::Interrupted),
+        K::TurnEnded => matches!(what, AgentWhat::TurnEnded { .. }),
+        K::Result => matches!(what, AgentWhat::Result { .. }),
+        K::Typed { .. } => false,
     }
 }
 
@@ -1336,9 +1359,11 @@ impl Handler for ApiHandler<'_> {
                 what: format!("between 1 and {CONVERSATION_PAGE_MAX}"),
             });
         }
-        let point = |c: Option<&str>| c.map(parse_conversation_cursor).transpose();
-        let from = point(input.from.as_deref())?;
-        let before = point(input.before.as_deref())?;
+        let point = |field: &str, c: Option<&str>| {
+            c.map(|c| parse_conversation_cursor(field, c)).transpose()
+        };
+        let from = point("from", input.from.as_deref())?;
+        let before = point("before", input.before.as_deref())?;
         let limit = usize::from(input.limit);
         let page = handle.read(&mut self.deps, move |l| {
             let view = l.views().conversation();
@@ -3595,6 +3620,18 @@ exec cat >/dev/null
         assert_eq!(kinds, ["Prompt", "Thinking"]);
         assert_eq!(get(&from, "later"), &Json::Bool(true));
         assert_eq!(get(&from, "earlier"), &Json::Bool(false));
+        // A start after the end is an empty page, never a crash.
+        let last_cursor = text(&all[4], &["cursor"]).to_owned();
+        let input = format!(
+            r#"{{"job":"{job}","from":"{last_cursor}","before":"{first_cursor}","limit":5}}"#
+        );
+        let reversed = call(&host, &Caller::Local, "conversation", &input).unwrap();
+        assert!(entries(&reversed).is_empty());
+        let bad = format!(r#"{{"job":"{job}","from":"nope","before":null,"limit":5}}"#);
+        assert!(matches!(
+            call(&host, &Caller::Local, "conversation", &bad),
+            Err(ApiError::BadInput { path, .. }) if path == "from"
+        ));
         let bad = format!(r#"{{"job":"{job}","from":null,"before":"nope","limit":5}}"#);
         assert!(matches!(
             call(&host, &Caller::Local, "conversation", &bad),

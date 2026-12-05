@@ -409,29 +409,20 @@ fn another_calls_result_does_not_end_a_permission_prompt() {
     assert!(changed, "the Bash prompt was answered; this one is new");
 }
 
-/// The hook may come after the call's own record, too.
+/// Claude reports a prompt before writing its call (seen 2026-11-30), so a prompt is tied
+/// only to a call that comes after it. A call already there may be another one with the
+/// same input, so its result does not end the prompt; a stop or the end of the turn does.
 #[test]
-fn a_prompt_reported_after_its_call_ends_with_that_calls_result() {
+fn a_prompt_is_tied_only_to_a_call_that_comes_after_it() {
     let mut c = Conversation::default();
     let mut feed = Feed::default();
     let h = hook(run(1));
     let src = transcript(run(1));
     feed.authored(&mut c, T0, Author::Human, agent_requested(1));
-    let input = r#"{"command":"ls"}"#;
-    feed.agent(
-        &mut c,
-        &src,
-        T0 + 1,
-        AgentWhat::ToolCall {
-            call: argus_core::ids::ToolCallId("t1".into()),
-            name: ToolName("Bash".into()),
-            input_json: input.into(),
-            touches: Vec::new(),
-        },
-    );
+    feed.agent(&mut c, &src, T0 + 1, call("t1", "Bash"));
     let asked = AskedCall {
         name: ToolName("Bash".into()),
-        input_json: input.into(),
+        input_json: "{}".into(),
     };
     feed.agent(
         &mut c,
@@ -446,5 +437,105 @@ fn a_prompt_reported_after_its_call_ends_with_that_calls_result() {
         T0 + 9,
         AgentWhat::PermissionWait { asked: None },
     );
+    assert!(!changed);
+    feed.agent(
+        &mut c,
+        &src,
+        T0 + 10,
+        AgentWhat::TurnEnded { stop_reason: None },
+    );
+    let (_, changed) = feed.agent(
+        &mut c,
+        &h,
+        T0 + 11,
+        AgentWhat::PermissionWait { asked: None },
+    );
     assert!(changed);
+}
+
+/// The transcript is read after the process exits: a call read then has no result to wait
+/// for, unless the run starts again.
+#[test]
+fn a_call_read_after_its_run_ended_is_not_running() {
+    let mut c = Conversation::default();
+    let mut feed = Feed::default();
+    let src = transcript(run(1));
+    feed.authored(&mut c, T0, Author::Human, agent_requested(1));
+    feed.authored(&mut c, T0, Author::Host, started(1));
+    feed.authored(&mut c, T0 + 9, Author::Host, finished(1, 0));
+    feed.agent(&mut c, &src, T0 + 5, call("late", "Bash"));
+    assert_eq!(
+        kinds(&c)[0].1,
+        EntryKind::ToolCall {
+            end: CallEnd::RunEnded {
+                at: UnixMillis(T0 + 9)
+            }
+        }
+    );
+    feed.authored(&mut c, T0 + 20, Author::Host, started(1));
+    feed.agent(&mut c, &src, T0 + 21, call("again", "Bash"));
+    assert_eq!(kinds(&c)[1].1, EntryKind::ToolCall { end: CallEnd::Open });
+}
+
+/// A result that comes before its call still answers the prompt that asked for the call.
+#[test]
+fn a_prompt_ends_when_its_call_comes_with_a_result_already_in() {
+    let mut c = Conversation::default();
+    let mut feed = Feed::default();
+    let h = hook(run(1));
+    let src = transcript(run(1));
+    feed.authored(&mut c, T0, Author::Human, agent_requested(1));
+    let asked = AskedCall {
+        name: ToolName("Bash".into()),
+        input_json: "{}".into(),
+    };
+    feed.agent(
+        &mut c,
+        &h,
+        T0 + 1,
+        AgentWhat::PermissionWait { asked: Some(asked) },
+    );
+    feed.agent(&mut c, &src, T0 + 3, result("t1", false));
+    feed.agent(&mut c, &src, T0 + 2, call("t1", "Bash"));
+    let (_, changed) = feed.agent(
+        &mut c,
+        &h,
+        T0 + 9,
+        AgentWhat::PermissionWait { asked: None },
+    );
+    assert!(changed, "the asked call was answered; this prompt is new");
+}
+
+/// Two open calls that ask the same: a prompt reported after both cannot say which one it
+/// is about, so it is tied to neither.
+#[test]
+fn a_prompt_is_not_tied_to_one_of_two_equal_open_calls() {
+    let mut c = Conversation::default();
+    let mut feed = Feed::default();
+    let h = hook(run(1));
+    let src = transcript(run(1));
+    feed.authored(&mut c, T0, Author::Human, agent_requested(1));
+    feed.agent(&mut c, &src, T0 + 1, call("a", "Bash"));
+    feed.agent(&mut c, &src, T0 + 2, call("b", "Bash"));
+    let asked = AskedCall {
+        name: ToolName("Bash".into()),
+        input_json: "{}".into(),
+    };
+    feed.agent(
+        &mut c,
+        &h,
+        T0 + 3,
+        AgentWhat::PermissionWait { asked: Some(asked) },
+    );
+    feed.agent(&mut c, &src, T0 + 4, result("a", false));
+    let (_, changed) = feed.agent(
+        &mut c,
+        &h,
+        T0 + 9,
+        AgentWhat::PermissionWait { asked: None },
+    );
+    assert!(
+        !changed,
+        "maybe b's prompt still; a guess could make it a second entry"
+    );
 }
