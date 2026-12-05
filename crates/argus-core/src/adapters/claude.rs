@@ -14,7 +14,7 @@ use crate::source::{
     PlanStatus, SourceKind, TokenUsage, TouchHow,
 };
 
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 
 /// `claude --session-id <run-uuid> [--model m] <prompt>` under a PTY in the job worktree,
 /// or, to deliver feedback (`launch.resume`), `claude --resume <earlier-run-uuid>
@@ -303,6 +303,7 @@ const BOOKKEEPING: &[&str] = &[
     "continued-in",
     "cost-state",
     "custom-title",
+    "data-flow-records",
     "file-history-delta",
     "file-history-snapshot",
     "frame-link",
@@ -312,8 +313,10 @@ const BOOKKEEPING: &[&str] = &[
     "pr-link",
     "queue-operation",
     "relocated",
+    "session-owner",
     "summary",
     "system",
+    "tools-used",
     "worktree-state",
 ];
 
@@ -798,6 +801,10 @@ mod tests {
             "file-history-snapshot",
             "system",
             "queue-operation",
+            // Seen in 2.1.329 transcripts (2026-12-02).
+            "session-owner",
+            "data-flow-records",
+            "tools-used",
         ] {
             let line = format!(r#"{{"type":"{tag}","uuid":"x"}}"#);
             assert_eq!(
