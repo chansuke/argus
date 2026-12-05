@@ -21,10 +21,14 @@ export function fakeHost(): FakeHost {
       const reply = answers.get(op);
       return reply === undefined ? new Promise(() => {}) : Promise.resolve().then(() => reply(input));
     },
-    subscribe(op, _input, onValue) {
+    subscribe(op, input, onValue) {
+      calls.push({ op, input });
       const sinks = open.get(op) ?? new Set();
       open.set(op, sinks.add(onValue));
-      if (latest.has(op)) onValue(latest.get(op));
+      // An answer set for a subscription depends on its input (a page before a cursor).
+      const reply = answers.get(op);
+      if (reply !== undefined) onValue(reply(input));
+      else if (latest.has(op)) onValue(latest.get(op));
       return () => sinks.delete(onValue);
     },
     blobUrl: (job, blob) => `fake://${job}/${blob}`,

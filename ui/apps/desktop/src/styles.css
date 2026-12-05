@@ -163,6 +163,21 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
 .record > pre { background: var(--deep); border-left: 1px solid #22262c; }
 .evidence { max-width: 320px; border-radius: 8px; border: 1px solid var(--line); }
 
+.entry { padding: 12px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.entry .head { gap: 8px 10px; }
+.entry .head .tap { min-height: 28px; font-size: 13px; }
+.entry.Prompt { border-color: var(--note-line); }
+.entry.Thinking { background: var(--ground); }
+.entry.Thinking .pre { font-style: italic; }
+.entry.Permission, .entry.Interrupted { border-color: var(--bad-line); }
+.entry.TurnEnded { padding: 6px 16px; background: transparent; border-style: dashed; }
+.entry.sub { margin-left: 28px; border-left: 3px solid var(--busy-line); }
+.entry.compact { padding: 8px 12px; gap: 4px; }
+.entry.compact .line { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.entry details > summary { min-height: 32px; font-size: 13px; }
+.entry pre.bad { border-color: var(--bad-line); color: var(--bad); }
+.jump { position: sticky; bottom: 16px; align-self: center; box-shadow: 0 4px 16px #0008; }
+
 @media (max-width: 640px) {
   .page { padding: 16px; }
   .nav { max-width: none; border-right: 0; border-bottom: 1px solid var(--line); }

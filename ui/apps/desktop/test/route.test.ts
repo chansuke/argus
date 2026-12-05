@@ -8,7 +8,7 @@ describe("routes", () => {
       { screen: "glance" },
       { screen: "new" },
       { screen: "assets" },
-      ...(["job", "review", "checks", "timeline"] as const).map((screen) => ({ screen, job })),
+      ...(["job", "conversation", "review", "checks", "timeline"] as const).map((screen) => ({ screen, job })),
       { screen: "decide", job, tree: "4e1f" },
       { screen: "decide", job, tree: null },
       { screen: "raw", job, fact: null, source: null },

@@ -139,6 +139,7 @@ export function Composer(props: { label: string; send: string; busy: boolean; on
 
 const TABS: readonly (readonly [Exclude<JobScreen, "decide" | "raw">, string])[] = [
   ["job", "Job"],
+  ["conversation", "Conversation"],
   ["review", "Review"],
   ["checks", "Checks"],
   ["timeline", "Timeline"],
