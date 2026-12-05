@@ -33,6 +33,7 @@ export default function Conversation() {
     <Screen
       title="What it's doing"
       detail={card?.title ?? "Conversation"}
+      follow
       onBack={() => {
         router.back();
       }}
