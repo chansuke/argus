@@ -9,6 +9,7 @@
 //! They are computed when asked, never stored or synced.
 
 pub mod checks;
+pub mod conversation;
 pub mod glance;
 pub mod insights;
 pub mod packet;
@@ -26,6 +27,7 @@ use crate::fact::{Fact, FactBody};
 use crate::source::{SourceFamily, SourceMeta};
 
 use checks::Checks;
+use conversation::Conversation;
 use insights::Insights;
 use progress::Progress;
 use review::ReviewBoard;
@@ -150,6 +152,7 @@ view_set! {
     JobViews(JobView): LedgerKind::Job, admit = review::admit => {
         runs: Runs,
         transcript: Transcript,
+        conversation: Conversation,
         timeline: Timeline,
         progress: Progress,
         review: ReviewBoard,

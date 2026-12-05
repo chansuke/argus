@@ -565,6 +565,41 @@ fn a_source_is_listed_paged_and_pruned_whole() {
     assert!(matches!(reopened.raw(&ids[0]), Err(LedgerError::Pruned(_))));
 }
 
+#[test]
+fn many_frames_read_at_once_equal_each_read_alone_in_the_order_asked() {
+    let dir = scratch("raw-many");
+    let mut ledger = TestLedger::open(&dir).unwrap();
+    let meta = transcript(run(1), "/h/.claude/projects/w/s.jsonl");
+    ledger.open_source(meta.clone()).unwrap();
+    let ids = ledger.observe(meta.id, frames(LINES, 0)).unwrap();
+    let asked = vec![ids[2].clone(), ids[0].clone(), ids[2].clone()];
+    let many: Vec<Vec<u8>> = ledger
+        .raw_many(&asked)
+        .into_iter()
+        .map(|r| r.unwrap().bytes)
+        .collect();
+    let alone: Vec<Vec<u8>> = asked
+        .iter()
+        .map(|id| ledger.raw(id).unwrap().bytes)
+        .collect();
+    assert_eq!(many, alone);
+
+    let gone = argus_log::EventId {
+        actor: ids[0].actor.clone(),
+        seq: argus_log::Seq::FIRST.next().next().next(),
+    };
+    assert!(ledger.raw_many(std::slice::from_ref(&gone))[0].is_err());
+    ledger.prune_source(meta.id).unwrap();
+    assert!(matches!(
+        &ledger.raw_many(&ids)[..],
+        [
+            Err(LedgerError::Pruned(_)),
+            Err(LedgerError::Pruned(_)),
+            Err(LedgerError::Pruned(_))
+        ]
+    ));
+}
+
 /// A ledger directory holding one transcript with `lines`.
 fn stats_dir(name: &str, lines: &[&str]) -> PathBuf {
     let dir = scratch(name);
