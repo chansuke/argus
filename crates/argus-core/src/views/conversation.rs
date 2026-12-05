@@ -27,6 +27,8 @@ pub struct Conversation {
     /// human typed. A `Notification` meanwhile is taken as that prompt again: it names
     /// nothing, so a second prompt reported only by `Notification` cannot be told apart.
     asking: BTreeMap<RunId, Asking>,
+    /// Runs whose last attempt ended, and when; a new attempt removes them.
+    ended: BTreeMap<RunId, UnixMillis>,
 }
 
 #[derive(Debug)]
@@ -131,6 +133,15 @@ impl Conversation {
         limit: usize,
     ) -> Page<'_> {
         use std::ops::Bound::{Excluded, Included, Unbounded};
+        if let (Some(lo), Some(hi)) = (from, before)
+            && lo >= hi
+        {
+            return Page {
+                entries: Vec::new(),
+                earlier: self.entries.range(..(lo.0, lo.1.clone())).next().is_some(),
+                later: false,
+            };
+        }
         let lo = from.map_or(Unbounded, |(at, f)| Included((at, f.clone())));
         let hi = before.map_or(Unbounded, |(at, f)| Excluded((at, f.clone())));
         let span = self.entries.range((lo, hi));
@@ -220,7 +231,12 @@ impl Conversation {
                 self.agents.insert(*run);
                 false
             }
+            Event::RunStarted { run, .. } if self.agents.contains(run) => {
+                self.ended.remove(run);
+                false
+            }
             Event::RunFinished { run, .. } if self.agents.contains(run) => {
+                self.ended.insert(*run, fact.at);
                 self.run_ended(*run, fact.at)
             }
             Event::RunInput { run, .. } if self.agents.contains(run) => {
@@ -273,8 +289,21 @@ impl Conversation {
                     && asking.key == what
                     && asking.call.is_none()
                 {
-                    asking.call = Some(call.clone());
+                    // A result that came first answered it already.
+                    match end {
+                        CallEnd::Result { .. } => {
+                            self.asking.remove(&run);
+                        }
+                        CallEnd::Open | CallEnd::RunEnded { .. } => {
+                            asking.call = Some(call.clone())
+                        }
+                    }
                 }
+                // Read after its run ended: no result will come from that attempt.
+                let end = match (end, self.ended.get(&run)) {
+                    (CallEnd::Open, Some(at)) => CallEnd::RunEnded { at: *at },
+                    (end, _) => end,
+                };
                 let entry = (at, fact.id.clone());
                 self.calls.insert(key, Call { entry, key: what });
                 EntryKind::ToolCall { end }
@@ -311,20 +340,7 @@ impl Conversation {
                     None => {}
                     Some(asked) => {
                         let key = call_key(&asked.name, &asked.input_json);
-                        // Its call's record may have come first; the newest open one.
-                        let call = self
-                            .calls
-                            .range((run, ToolCallId(String::new()))..)
-                            .take_while(|((r, _), _)| *r == run)
-                            .filter(|(_, c)| c.key == key)
-                            .filter(|(_, c)| {
-                                self.entries.get(&c.entry).is_some_and(|e| {
-                                    matches!(e.kind, EntryKind::ToolCall { end: CallEnd::Open })
-                                })
-                            })
-                            .max_by_key(|(_, c)| c.entry.clone())
-                            .map(|((_, id), _)| id.clone());
-                        self.asking.insert(run, Asking { key, call });
+                        self.asking.insert(run, Asking { key, call: None });
                     }
                 }
                 EntryKind::Permission {
