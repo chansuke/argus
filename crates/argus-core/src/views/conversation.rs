@@ -21,8 +21,9 @@ pub struct Conversation {
     calls: BTreeMap<(RunId, ToolCallId), (UnixMillis, FactId)>,
     /// Results that came before their call, shown alone until it comes.
     early: BTreeMap<(RunId, ToolCallId), (UnixMillis, FactId)>,
-    /// The kind of each run's entry added last, in arrival order.
-    last: BTreeMap<RunId, EntryKind>,
+    /// Runs whose named permission prompt has had no answer yet: a result, a stop, the
+    /// end of the turn, a new prompt, or keys typed.
+    asking: BTreeSet<RunId>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -97,7 +98,23 @@ impl Conversation {
     }
 
     fn add(&mut self, at: UnixMillis, fact: FactId, entry: Entry) {
-        self.last.insert(entry.run, entry.kind.clone());
+        match entry.kind {
+            EntryKind::Permission { named: true } => {
+                self.asking.insert(entry.run);
+            }
+            EntryKind::Permission { named: false }
+            | EntryKind::ToolCall { .. }
+            | EntryKind::Reply
+            | EntryKind::Thinking => {}
+            EntryKind::ToolResult
+            | EntryKind::Interrupted
+            | EntryKind::TurnEnded
+            | EntryKind::Result
+            | EntryKind::Prompt
+            | EntryKind::Typed { .. } => {
+                self.asking.remove(&entry.run);
+            }
+        }
         self.entries.insert((at, fact), entry);
     }
 
@@ -156,6 +173,7 @@ impl Conversation {
                     && let EntryKind::ToolCall { result } = &mut entry.kind
                 {
                     *result = Some(fact.id.clone());
+                    self.asking.remove(&run);
                     return true;
                 }
                 self.early.insert(key, (at, fact.id.clone()));
@@ -163,10 +181,8 @@ impl Conversation {
             }
             AgentWhat::PermissionWait { asked } => {
                 // `Notification` repeats, without the call, a prompt `PermissionRequest`
-                // reported just before.
-                if asked.is_none()
-                    && self.last.get(&run) == Some(&EntryKind::Permission { named: true })
-                {
+                // reported before it (the call's own record may come in between).
+                if asked.is_none() && self.asking.contains(&run) {
                     return false;
                 }
                 EntryKind::Permission {

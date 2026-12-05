@@ -214,6 +214,56 @@ fn a_permission_prompt_is_one_entry_though_two_hooks_report_it() {
     );
 }
 
+/// The order Claude Code 2.1.329 used (2026-11-30): the hook as the menu appears, then the
+/// call's own transcript record, then `Notification` about six seconds later.
+#[test]
+fn a_permission_prompt_is_one_entry_though_its_call_comes_between_the_two_hooks() {
+    let mut c = Conversation::default();
+    let mut feed = Feed::default();
+    let h = hook(run(1));
+    let src = transcript(run(1));
+    feed.authored(&mut c, T0, Author::Human, agent_requested(1));
+    let asked = AskedCall {
+        name: ToolName("Bash".into()),
+        input_json: "{}".into(),
+    };
+    feed.agent(
+        &mut c,
+        &h,
+        T0 + 1,
+        AgentWhat::PermissionWait { asked: Some(asked) },
+    );
+    feed.agent(&mut c, &src, T0 + 2, call("t1", "Bash"));
+    let (_, changed) = feed.agent(
+        &mut c,
+        &h,
+        T0 + 7,
+        AgentWhat::PermissionWait { asked: None },
+    );
+    assert!(!changed, "the same prompt, still on screen");
+    // Answered: the call ran. A later prompt that names nothing is a prompt of its own.
+    let (result_fact, _) = feed.agent(&mut c, &src, T0 + 8, result("t1", false));
+    feed.agent(
+        &mut c,
+        &h,
+        T0 + 9,
+        AgentWhat::PermissionWait { asked: None },
+    );
+    assert_eq!(
+        kinds(&c),
+        vec![
+            (1, EntryKind::Permission { named: true }),
+            (
+                2,
+                EntryKind::ToolCall {
+                    result: Some(result_fact)
+                }
+            ),
+            (9, EntryKind::Permission { named: false }),
+        ]
+    );
+}
+
 #[test]
 fn a_page_is_the_newest_entries_before_a_point_oldest_first() {
     let mut c = Conversation::default();
