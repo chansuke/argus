@@ -36,6 +36,7 @@ function Home(props: { title: string; detail?: string; footer?: ReactNode; child
 
 function Prompt({ card, ask }: { card: JobCard; ask: PermissionAsk }) {
   const { api } = useSession();
+  const router = useRouter();
   const now = useNow();
   const command = useCommand();
   const [sent, setSent] = useState<Ack | null>(null);
@@ -78,6 +79,12 @@ function Prompt({ card, ask }: { card: JobCard; ask: PermissionAsk }) {
           <Note>Deny stops the agent. It then waits for you to say what to do instead.</Note>
         </>
       )}
+      <Button
+        text="What led here"
+        onPress={() => {
+          router.push({ pathname: "/jobs/[job]/conversation", params: { job: card.job } });
+        }}
+      />
     </Home>
   );
 }
