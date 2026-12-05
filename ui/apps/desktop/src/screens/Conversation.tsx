@@ -38,7 +38,7 @@ export function Conversation({ job }: { job: string }) {
   const agents = pulse.kind === "ready" ? pulse.value.detail.card.agents : [];
   const [show, setShow] = useState<Show>("all");
   const now = useNow();
-  const follow = useFollow(view.entries.length);
+  const follow = useFollow(view.entries.at(-1)?.fact);
   const runs = new Set(view.entries.map((e) => e.run));
   const newest = view.live.kind === "ready" ? view.live.value : undefined;
   const total = newest?.total ?? 0;
@@ -99,8 +99,9 @@ export function Conversation({ job }: { job: string }) {
 }
 
 /** Keeps the newest entry in view while the reader is at the end, and stays put while
- * they read further up. */
-function useFollow(count: number): { end: React.RefObject<HTMLDivElement | null>; away: boolean; jump: () => void } {
+ * they read further up. `last` is the newest entry: older ones read in above it are not
+ * news. */
+function useFollow(last: string | undefined): { end: React.RefObject<HTMLDivElement | null>; away: boolean; jump: () => void } {
   const end = useRef<HTMLDivElement | null>(null);
   const atEnd = useRef(true);
   const [away, setAway] = useState(false);
@@ -116,10 +117,10 @@ function useFollow(count: number): { end: React.RefObject<HTMLDivElement | null>
     };
   }, []);
   useLayoutEffect(() => {
-    if (count === 0) return;
+    if (last === undefined) return;
     if (atEnd.current) end.current?.scrollIntoView({ block: "end" });
     else setAway(true);
-  }, [count]);
+  }, [last]);
   return {
     end,
     away,
