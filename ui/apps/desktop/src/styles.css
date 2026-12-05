@@ -173,7 +173,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
 .entry.TurnEnded { padding: 6px 16px; background: transparent; border-style: dashed; }
 .entry.sub { margin-left: 28px; border-left: 3px solid var(--busy-line); }
 .entry.compact { padding: 8px 12px; gap: 4px; }
-.entry.compact .line { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.entry.compact .line { overflow: hidden; white-space: pre; text-overflow: ellipsis; }
 .entry details > summary { min-height: 32px; font-size: 13px; }
 .entry pre.bad { border-color: var(--bad-line); color: var(--bad); }
 .jump { position: sticky; bottom: 16px; align-self: center; box-shadow: 0 4px 16px #0008; }

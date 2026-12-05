@@ -19,6 +19,9 @@ import { ConnectionNote } from "../../../src/ConnectionNote";
 import { Body, Button, Code, ErrorNote, Loaded, Note, Panel, Pill, Screen, styles } from "../../../src/parts";
 import { useSession } from "../../../src/session";
 
+/** The phone has no raw log: say where the rest of a cut text can be read. */
+const cutNote = (n: string | null) => (n === null ? null : `${n} Open this job on the desktop to read it.`);
+
 const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour12: false });
 
 /** What the agents said and ran, newest last. One line each; a tap shows all of it. */
@@ -108,14 +111,14 @@ function Ended({ state }: { state: CallState }) {
       return (
         <>
           <Code label="Output">{state.output.output.text === "" ? "(empty)" : state.output.output.text}</Code>
-          {clipNote(state.output.output) !== null && <Note>{clipNote(state.output.output)}</Note>}
+          {cutNote(clipNote(state.output.output)) !== null && <Note>{cutNote(clipNote(state.output.output))}</Note>}
         </>
       );
   }
 }
 
 function Whole({ said }: { said: Said }) {
-  const note = (n: string | null) => (n === null ? null : <Note>{n}</Note>);
+  const note = (n: string | null) => (cutNote(n) === null ? null : <Note>{cutNote(n)}</Note>);
   switch (said.kind) {
     case "Prompt":
     case "Reply":

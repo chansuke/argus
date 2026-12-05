@@ -189,4 +189,95 @@ describe("useConversation", () => {
     expect(ns(result.current.entries)).toEqual([299, 300]);
     expect(result.current.newerHidden).toBe(false);
   });
+
+  it("forgets a job's history when the job changes, so going back starts clean", () => {
+    const h = host(range(1, 6));
+    const hold = {
+      conversation: (input: ConversationQuery, value: (p: ConversationPage) => void) => {
+        if (input.before === null) return h.api.conversation(input, value);
+        const sub = { input, value };
+        h.open.add(sub);
+        return () => {
+          h.open.delete(sub);
+        };
+      },
+    };
+    const { result, rerender } = renderHook(({ job }) => useConversation(hold, job, 2), { initialProps: { job: "a" } });
+    act(() => {
+      result.current.loadEarlier();
+    });
+    rerender({ job: "b" });
+    rerender({ job: "a" });
+    expect(result.current.loadingEarlier).toBe(false);
+    expect([...h.open].filter((s) => s.input.before !== null)).toHaveLength(0);
+  });
+
+  it("opens each older part once, and does not reopen the ones it has when another comes", () => {
+    const h = host(range(1, 400));
+    let opened = 0;
+    const counting = {
+      conversation: (input: ConversationQuery, value: (p: ConversationPage) => void) => {
+        if (input.from !== null && input.before !== null) opened += 1;
+        return h.api.conversation(input, value);
+      },
+    };
+    const { result } = renderHook(() => useConversation(counting, "j", 2));
+    act(() => {
+      result.current.loadEarlier();
+    });
+    act(() => {
+      result.current.loadEarlier();
+    });
+    expect(ns(result.current.entries)).toHaveLength(202);
+    expect(opened).toBe(2);
+  });
+
+  it("shows no part of the newest page that would leave a hole next to the older parts", () => {
+    const h = host(range(1, 6));
+    let answerLookup: (() => void) | undefined;
+    const late = {
+      conversation: (input: ConversationQuery, value: (p: ConversationPage) => void) => {
+        if (input.from === null && input.before !== null) {
+          answerLookup = () => {
+            h.api.conversation(input, value)();
+          };
+          return () => {};
+        }
+        // The newest part from the anchor has not answered yet.
+        if (input.from !== null && input.before === null) return () => {};
+        return h.api.conversation(input, value);
+      },
+    };
+    const { result } = renderHook(() => useConversation(late, "j", 2));
+    act(() => {
+      result.current.loadEarlier();
+    });
+    // Meanwhile the newest page moves on past where the older part will end.
+    h.set(range(1, 8));
+    act(() => {
+      answerLookup?.();
+    });
+    const shown = ns(result.current.entries);
+    expect(shown.includes(7) && !shown.includes(5)).toBe(false);
+  });
+
+  it("calls a part that failed a gap, so the reader can start over", () => {
+    const h = host(range(1, 6));
+    const failing = {
+      conversation: (input: ConversationQuery, value: (p: ConversationPage) => void, error?: (e: unknown) => void) => {
+        if (input.from !== null && input.before !== null) {
+          error?.({ kind: "Internal", what: "boom" });
+          return () => {};
+        }
+        return h.api.conversation(input, value);
+      },
+    };
+    const { result } = renderHook(() => useConversation(failing, "j", 2));
+    act(() => {
+      result.current.loadEarlier();
+    });
+    expect(result.current.error).toEqual({ kind: "Internal", what: "boom" });
+    expect(result.current.gap).toBe(true);
+  });
 });
+
