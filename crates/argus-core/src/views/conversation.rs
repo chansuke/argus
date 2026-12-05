@@ -17,13 +17,39 @@ pub struct Conversation {
     /// where their result is.
     agents: BTreeSet<RunId>,
     entries: BTreeMap<(UnixMillis, FactId), Entry>,
-    /// Calls by run and id, so their result finds them.
-    calls: BTreeMap<(RunId, ToolCallId), (UnixMillis, FactId)>,
+    /// Calls by run and id, so their result finds them, with what they ask to do
+    /// (`call_key`), so a permission prompt finds its call.
+    calls: BTreeMap<(RunId, ToolCallId), Call>,
     /// Results that came before their call, shown alone until it comes.
     early: BTreeMap<(RunId, ToolCallId), (UnixMillis, FactId)>,
-    /// Runs whose named permission prompt has had no answer yet: a result, a stop, the
-    /// end of the turn, a new prompt, or keys typed.
-    asking: BTreeSet<RunId>,
+    /// Runs whose named permission prompt has had no answer yet. It ends with the asked
+    /// call's result, a stop, the end of the turn, a new prompt, a result, or keys the
+    /// human typed. A `Notification` meanwhile is taken as that prompt again: it names
+    /// nothing, so a second prompt reported only by `Notification` cannot be told apart.
+    asking: BTreeMap<RunId, Asking>,
+}
+
+#[derive(Debug)]
+struct Call {
+    entry: (UnixMillis, FactId),
+    key: u64,
+}
+
+#[derive(Debug)]
+struct Asking {
+    key: u64,
+    /// The asked call, once its record is seen.
+    call: Option<ToolCallId>,
+}
+
+/// What a call asks to do, as a number: equal name and input give equal keys. FNV-1a,
+/// so it is the same on every replay.
+fn call_key(name: &ToolName, input: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.0.bytes().chain([0]).chain(input.bytes()) {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -39,9 +65,8 @@ pub enum EntryKind {
     Prompt,
     Reply,
     Thinking,
-    /// `result` is the fact of the call's result, once there is one.
     ToolCall {
-        result: Option<FactId>,
+        end: CallEnd,
     },
     /// A result whose call argus has not seen.
     ToolResult,
@@ -59,6 +84,18 @@ pub enum EntryKind {
     },
 }
 
+/// How a tool call ended, as far as argus knows.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CallEnd {
+    /// No result yet, and its run is still going.
+    Open,
+    /// `at` is when the result was written; `fact` holds it.
+    Result { at: UnixMillis, fact: FactId },
+    /// Its run's attempt ended at `at` with no result for it. A result read later (a
+    /// transcript is read after the process exits) still replaces this.
+    RunEnded { at: UnixMillis },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Typist {
     Human,
@@ -66,29 +103,66 @@ pub enum Typist {
     Host,
 }
 
-/// Entries oldest first. `earlier`: there are entries before the first one.
+/// Entries oldest first. `earlier`: there are entries before the first one. `later`:
+/// there are entries after the last one, before the page's end.
 #[derive(Debug)]
 pub struct Page<'a> {
     pub entries: Vec<(UnixMillis, &'a FactId, &'a Entry)>,
     pub earlier: bool,
+    pub later: bool,
+}
+
+type Point<'a> = (UnixMillis, &'a FactId);
+
+fn pick<'a>(
+    ((at, fact), entry): (&'a (UnixMillis, FactId), &'a Entry),
+) -> (UnixMillis, &'a FactId, &'a Entry) {
+    (*at, fact, entry)
 }
 
 impl Conversation {
-    /// The newest `limit` entries before `before` (all, when `None`), oldest first.
-    pub fn page(&self, before: Option<(UnixMillis, &FactId)>, limit: usize) -> Page<'_> {
-        let mut newest_first = match before {
-            Some((at, fact)) => self.entries.range(..(at, fact.clone())),
-            None => self.entries.range(..),
+    /// Entries before `before` (to the end, when `None`), oldest first. Without `from`:
+    /// the newest `limit` of them. With `from`: the oldest `limit` from `from` on, so a
+    /// page that starts where another ended leaves nothing out between them.
+    pub fn page(
+        &self,
+        from: Option<Point<'_>>,
+        before: Option<Point<'_>>,
+        limit: usize,
+    ) -> Page<'_> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let lo = from.map_or(Unbounded, |(at, f)| Included((at, f.clone())));
+        let hi = before.map_or(Unbounded, |(at, f)| Excluded((at, f.clone())));
+        let span = self.entries.range((lo, hi));
+        let (entries, earlier, later) = match from {
+            Some(_) => {
+                let mut oldest_first = span;
+                let entries: Vec<_> = oldest_first.by_ref().take(limit).map(pick).collect();
+                let later = oldest_first.next().is_some();
+                (entries, None, later)
+            }
+            None => {
+                let mut newest_first = span.rev();
+                let mut entries: Vec<_> = newest_first.by_ref().take(limit).map(pick).collect();
+                entries.reverse();
+                (entries, Some(newest_first.next().is_some()), false)
+            }
+        };
+        let earlier = earlier.unwrap_or_else(|| match entries.first() {
+            Some((at, fact, _)) => self
+                .entries
+                .range(..(*at, (*fact).clone()))
+                .next()
+                .is_some(),
+            None => {
+                from.is_some_and(|(at, f)| self.entries.range(..(at, f.clone())).next().is_some())
+            }
+        });
+        Page {
+            entries,
+            earlier,
+            later,
         }
-        .rev();
-        let mut entries: Vec<_> = newest_first
-            .by_ref()
-            .take(limit)
-            .map(|((at, fact), entry)| (*at, fact, entry))
-            .collect();
-        let earlier = newest_first.next().is_some();
-        entries.reverse();
-        Page { entries, earlier }
     }
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -98,24 +172,43 @@ impl Conversation {
     }
 
     fn add(&mut self, at: UnixMillis, fact: FactId, entry: Entry) {
-        match entry.kind {
-            EntryKind::Permission { named: true } => {
-                self.asking.insert(entry.run);
-            }
-            EntryKind::Permission { named: false }
+        let answers = match entry.kind {
+            EntryKind::Permission { .. }
             | EntryKind::ToolCall { .. }
+            | EntryKind::ToolResult
             | EntryKind::Reply
-            | EntryKind::Thinking => {}
-            EntryKind::ToolResult
-            | EntryKind::Interrupted
+            | EntryKind::Thinking
+            | EntryKind::Typed { by: Typist::Host } => false,
+            EntryKind::Interrupted
             | EntryKind::TurnEnded
             | EntryKind::Result
             | EntryKind::Prompt
-            | EntryKind::Typed { .. } => {
-                self.asking.remove(&entry.run);
-            }
+            | EntryKind::Typed { by: Typist::Human } => true,
+        };
+        if answers {
+            self.asking.remove(&entry.run);
         }
         self.entries.insert((at, fact), entry);
+    }
+
+    /// The run's attempt ended: its open calls will get no result from it.
+    fn run_ended(&mut self, run: RunId, at: UnixMillis) -> bool {
+        let mut changed = false;
+        for (_, call) in self.calls.range((run, ToolCallId(String::new()))..) {
+            let Some(entry) = self.entries.get_mut(&call.entry) else {
+                continue;
+            };
+            if entry.run != run {
+                break;
+            }
+            if let EntryKind::ToolCall { end } = &mut entry.kind
+                && *end == CallEnd::Open
+            {
+                *end = CallEnd::RunEnded { at };
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn authored(&mut self, fact: &Fact<'_>, author: &Author, event: &Event) -> bool {
@@ -126,6 +219,9 @@ impl Conversation {
             } => {
                 self.agents.insert(*run);
                 false
+            }
+            Event::RunFinished { run, .. } if self.agents.contains(run) => {
+                self.run_ended(*run, fact.at)
             }
             Event::RunInput { run, .. } if self.agents.contains(run) => {
                 let by = match author {
@@ -157,33 +253,79 @@ impl Conversation {
             AgentWhat::Prompt { .. } => EntryKind::Prompt,
             AgentWhat::Reply { .. } => EntryKind::Reply,
             AgentWhat::Thinking { .. } => EntryKind::Thinking,
-            AgentWhat::ToolCall { call, .. } => {
+            AgentWhat::ToolCall {
+                call,
+                name,
+                input_json,
+                ..
+            } => {
                 let key = (run, call.clone());
                 // A result that came first moves under its call.
-                let result = self.early.remove(&key).map(|early| {
-                    self.entries.remove(&early);
-                    early.1
-                });
-                self.calls.insert(key, (at, fact.id.clone()));
-                EntryKind::ToolCall { result }
+                let end = match self.early.remove(&key) {
+                    Some((at, fact)) => {
+                        self.entries.remove(&(at, fact.clone()));
+                        CallEnd::Result { at, fact }
+                    }
+                    None => CallEnd::Open,
+                };
+                let what = call_key(name, input_json);
+                if let Some(asking) = self.asking.get_mut(&run)
+                    && asking.key == what
+                    && asking.call.is_none()
+                {
+                    asking.call = Some(call.clone());
+                }
+                let entry = (at, fact.id.clone());
+                self.calls.insert(key, Call { entry, key: what });
+                EntryKind::ToolCall { end }
             }
             AgentWhat::ToolResult { call, .. } => {
                 let key = (run, call.clone());
-                if let Some(entry) = self.calls.get(&key).and_then(|c| self.entries.get_mut(c))
-                    && let EntryKind::ToolCall { result } = &mut entry.kind
+                if self
+                    .asking
+                    .get(&run)
+                    .is_some_and(|a| a.call.as_ref() == Some(call))
                 {
-                    *result = Some(fact.id.clone());
                     self.asking.remove(&run);
+                }
+                if let Some(entry) = self
+                    .calls
+                    .get(&key)
+                    .and_then(|c| self.entries.get_mut(&c.entry))
+                    && let EntryKind::ToolCall { end } = &mut entry.kind
+                {
+                    *end = CallEnd::Result {
+                        at,
+                        fact: fact.id.clone(),
+                    };
                     return true;
                 }
                 self.early.insert(key, (at, fact.id.clone()));
                 EntryKind::ToolResult
             }
             AgentWhat::PermissionWait { asked } => {
-                // `Notification` repeats, without the call, a prompt `PermissionRequest`
-                // reported before it (the call's own record may come in between).
-                if asked.is_none() && self.asking.contains(&run) {
-                    return false;
+                match asked {
+                    // `Notification` repeats, without the call, a prompt
+                    // `PermissionRequest` reported before it.
+                    None if self.asking.contains_key(&run) => return false,
+                    None => {}
+                    Some(asked) => {
+                        let key = call_key(&asked.name, &asked.input_json);
+                        // Its call's record may have come first; the newest open one.
+                        let call = self
+                            .calls
+                            .range((run, ToolCallId(String::new()))..)
+                            .take_while(|((r, _), _)| *r == run)
+                            .filter(|(_, c)| c.key == key)
+                            .filter(|(_, c)| {
+                                self.entries.get(&c.entry).is_some_and(|e| {
+                                    matches!(e.kind, EntryKind::ToolCall { end: CallEnd::Open })
+                                })
+                            })
+                            .max_by_key(|(_, c)| c.entry.clone())
+                            .map(|((_, id), _)| id.clone());
+                        self.asking.insert(run, Asking { key, call });
+                    }
                 }
                 EntryKind::Permission {
                     named: asked.is_some(),

@@ -113,29 +113,36 @@ vm_struct! { TimelinePage { items: Vec<TimelineItem>, buckets: Vec<TimelineBucke
 
 // ---- Conversation -----------------------------------------------------------------
 
-vm_struct! { /// `before`: an entry's `cursor`, to page back from it; `null` for the newest.
-ConversationQuery { job: String, before: Option<String>, limit: u16 } }
+vm_struct! { /// Entries before `before` (an entry's `cursor`; `null`: to the end). Without `from`,
+/// the newest `limit` of them; with `from` (a `cursor`), the oldest `limit` from that entry
+/// on, so a page that starts where another ended leaves nothing out between them.
+ConversationQuery { job: String, from: Option<String>, before: Option<String>, limit: u16 } }
 vm_tags! { Typist { Human, Host } }
 vm_struct! { /// Text as the agent wrote it. `more`: characters left out at the end, which the
 /// raw log has (the conversation screen stays fast on a huge tool output).
 Clip { text: String, more: u32 } }
 vm_struct! { /// A tool's result. `fact` opens it in the raw log.
 ToolOutput { fact: String, at_ms: i64, ok: bool, output: Clip } }
+vm_enum! { /// How a tool call ended. `NoResult`: its run ended at `at_ms` with no result for it.
+/// `Unreadable`: the result's frame `fact` is gone or does not read; `what` says why.
+CallState { Running {}, Done { output: ToolOutput }, NoResult { at_ms: i64 }, Unreadable { fact: String, what: String } } }
 vm_enum! { /// One thing in a conversation, in the agent's own words. `input` is the JSON the
-    /// agent sent; `result` is `null` while the call runs. `Unreadable`: the stored frame is
-    /// gone (pruned) or could not be read; `what` says why.
+    /// agent sent. `Typed`: bytes sent into the agent's terminal; `utf8` is false when some
+    /// were not text, and `text` then shows them as U+FFFD (the raw log has the bytes).
+    /// `Unreadable`: the stored frame is gone (pruned) or could not be read; `what` says why.
     Said {
         Prompt { text: Clip }, Reply { text: Clip, model: Option<String> }, Thinking { text: Clip },
-        ToolCall { call: String, name: String, input: Clip, result: Option<ToolOutput> },
+        ToolCall { call: String, name: String, input: Clip, state: CallState },
         ToolResult { call: String, output: ToolOutput },
         Permission { tool: Option<String>, input: Option<Clip> },
         Interrupted {}, TurnEnded { stop_reason: Option<String> }, Result { text: Clip, ok: bool },
-        Typed { by: Typist, text: String }, Unreadable { what: String },
+        Typed { by: Typist, text: Clip, utf8: bool }, Unreadable { what: String },
 } }
 vm_struct! { /// `sidechain`: said inside a subagent. `fact` opens it in the raw log.
 ConversationEntry { fact: String, cursor: String, run: String, at_ms: i64, sidechain: bool, said: Said } }
-vm_struct! { /// Entries oldest first. `earlier`: whether `before` = the first entry's `cursor` has more.
-ConversationPage { entries: Vec<ConversationEntry>, earlier: bool, total: u32 } }
+vm_struct! { /// Entries oldest first. `earlier`: there are entries before the first one. `later`:
+/// there are entries after the last one and before the page's `before`.
+ConversationPage { entries: Vec<ConversationEntry>, earlier: bool, later: bool, total: u32 } }
 
 // ---- Raw log ----------------------------------------------------------------------
 

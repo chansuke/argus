@@ -5,7 +5,7 @@
 use argus_core::event::{Author, Event, RunPurpose};
 use argus_core::ids::{FactId, Id128, InputId, RunId, ToolName, UnixMillis};
 use argus_core::source::{AgentWhat, AskedCall};
-use argus_core::views::conversation::{Conversation, EntryKind, Typist};
+use argus_core::views::conversation::{CallEnd, Conversation, EntryKind, Typist};
 
 mod common;
 use common::*;
@@ -13,7 +13,7 @@ use common::*;
 const T0: i64 = 1_790_000_000_000;
 
 fn kinds(c: &Conversation) -> Vec<(i64, EntryKind)> {
-    c.page(None, 100)
+    c.page(None, None, 100)
         .entries
         .into_iter()
         .map(|(at, _, e)| (at.0 - T0, e.kind.clone()))
@@ -78,14 +78,17 @@ fn the_conversation_lists_what_the_agent_did_with_each_call_beside_its_result() 
             (
                 3,
                 EntryKind::ToolCall {
-                    result: Some(result_fact)
+                    end: CallEnd::Result {
+                        at: UnixMillis(T0 + 4),
+                        fact: result_fact
+                    }
                 }
             ),
             (5, EntryKind::Reply),
             (6, EntryKind::TurnEnded),
         ]
     );
-    let page = c.page(None, 100);
+    let page = c.page(None, None, 100);
     let (_, fact, entry) = &page.entries[2];
     assert_eq!((*fact, entry.run), (&call_fact, run(1)));
 }
@@ -140,14 +143,20 @@ fn a_result_that_comes_before_its_call_is_shown_with_the_call_once_it_comes() {
         vec![(
             3,
             EntryKind::ToolCall {
-                result: Some(result_fact)
+                end: CallEnd::Result {
+                    at: UnixMillis(T0 + 4),
+                    fact: result_fact
+                }
             }
         )]
     );
     // The same call id in another run is another call.
     feed.authored(&mut c, T0, Author::Human, agent_requested(2));
     feed.agent(&mut c, &transcript(run(2)), T0 + 5, call("t1", "Bash"));
-    assert_eq!(kinds(&c)[1], (5, EntryKind::ToolCall { result: None }));
+    assert_eq!(
+        kinds(&c)[1],
+        (5, EntryKind::ToolCall { end: CallEnd::Open })
+    );
 }
 
 #[test]
@@ -256,7 +265,10 @@ fn a_permission_prompt_is_one_entry_though_its_call_comes_between_the_two_hooks(
             (
                 2,
                 EntryKind::ToolCall {
-                    result: Some(result_fact)
+                    end: CallEnd::Result {
+                        at: UnixMillis(T0 + 8),
+                        fact: result_fact
+                    }
                 }
             ),
             (9, EntryKind::Permission { named: false }),
@@ -273,15 +285,28 @@ fn a_page_is_the_newest_entries_before_a_point_oldest_first() {
     let facts: Vec<FactId> = (0..5)
         .map(|i| feed.agent(&mut c, &src, T0 + i, reply("r")).0)
         .collect();
-    let page = c.page(None, 2);
-    let got: Vec<&FactId> = page.entries.iter().map(|(_, f, _)| *f).collect();
-    assert_eq!(got, vec![&facts[3], &facts[4]]);
-    assert!(page.earlier);
-    let page = c.page(Some((UnixMillis(T0 + 3), &facts[3])), 10);
-    let got: Vec<&FactId> = page.entries.iter().map(|(_, f, _)| *f).collect();
-    assert_eq!(got, vec![&facts[0], &facts[1], &facts[2]]);
-    assert!(!page.earlier);
+    let at = |i: usize| (UnixMillis(T0 + i as i64), &facts[i]);
+    let got = |page: &argus_core::views::conversation::Page<'_>| -> Vec<FactId> {
+        page.entries.iter().map(|(_, f, _)| (*f).clone()).collect()
+    };
+    let page = c.page(None, None, 2);
+    assert_eq!(got(&page), facts[3..5]);
+    assert!(page.earlier && !page.later);
+    let page = c.page(None, Some(at(3)), 10);
+    assert_eq!(got(&page), facts[0..3]);
+    assert!(!page.earlier && !page.later);
     assert_eq!(c.len(), 5);
+
+    // From a point on: the oldest entries there, so nothing between two pages is skipped.
+    let page = c.page(Some(at(1)), None, 2);
+    assert_eq!(got(&page), facts[1..3]);
+    assert!(page.earlier && page.later);
+    let page = c.page(Some(at(1)), Some(at(4)), 10);
+    assert_eq!(got(&page), facts[1..4]);
+    assert!(
+        page.earlier && !page.later,
+        "what is past `before` is not `later`"
+    );
 }
 
 #[test]
@@ -299,6 +324,127 @@ fn subagent_records_are_marked_as_such() {
         true,
         reply("from a subagent"),
     );
-    let page = c.page(None, 10);
+    let page = c.page(None, None, 10);
     assert!(page.entries[0].2.sidechain);
+}
+
+/// A call that never got a result is not "running" once its run has ended.
+#[test]
+fn a_call_left_open_when_its_run_ends_says_so_until_a_result_comes() {
+    let mut c = Conversation::default();
+    let mut feed = Feed::default();
+    let src = transcript(run(1));
+    feed.authored(&mut c, T0, Author::Human, agent_requested(1));
+    feed.agent(&mut c, &src, T0 + 1, call("t1", "Bash"));
+    feed.agent(&mut c, &src, T0 + 2, call("t2", "Bash"));
+    feed.agent(&mut c, &src, T0 + 3, result("t2", false));
+    let (_, changed) = feed.authored(&mut c, T0 + 9, Author::Host, finished(1, 0));
+    assert!(changed);
+    let ends: Vec<CallEnd> = kinds(&c)
+        .into_iter()
+        .map(|(_, k)| match k {
+            EntryKind::ToolCall { end } => end,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        ends[0],
+        CallEnd::RunEnded {
+            at: UnixMillis(T0 + 9)
+        }
+    );
+    assert!(
+        matches!(ends[1], CallEnd::Result { .. }),
+        "an answered call stays answered"
+    );
+    // The transcript is read after the process exits, so a result can still come.
+    let (late, _) = feed.agent(&mut c, &src, T0 + 5, result("t1", true));
+    assert_eq!(
+        kinds(&c)[0].1,
+        EntryKind::ToolCall {
+            end: CallEnd::Result {
+                at: UnixMillis(T0 + 5),
+                fact: late
+            }
+        }
+    );
+}
+
+/// Only an answer to the asked call ends a named prompt: another call's result, run in
+/// parallel, does not, so its `Notification` is still the same prompt.
+#[test]
+fn another_calls_result_does_not_end_a_permission_prompt() {
+    let mut c = Conversation::default();
+    let mut feed = Feed::default();
+    let h = hook(run(1));
+    let src = transcript(run(1));
+    feed.authored(&mut c, T0, Author::Human, agent_requested(1));
+    feed.agent(&mut c, &src, T0 + 1, call("read", "Read"));
+    let asked = AskedCall {
+        name: ToolName("Bash".into()),
+        input_json: "{}".into(),
+    };
+    feed.agent(
+        &mut c,
+        &h,
+        T0 + 2,
+        AgentWhat::PermissionWait { asked: Some(asked) },
+    );
+    feed.agent(&mut c, &src, T0 + 3, call("bash", "Bash"));
+    feed.agent(&mut c, &src, T0 + 4, result("read", false));
+    let (_, changed) = feed.agent(
+        &mut c,
+        &h,
+        T0 + 8,
+        AgentWhat::PermissionWait { asked: None },
+    );
+    assert!(!changed, "still the Bash prompt");
+    feed.agent(&mut c, &src, T0 + 9, result("bash", false));
+    let (_, changed) = feed.agent(
+        &mut c,
+        &h,
+        T0 + 10,
+        AgentWhat::PermissionWait { asked: None },
+    );
+    assert!(changed, "the Bash prompt was answered; this one is new");
+}
+
+/// The hook may come after the call's own record, too.
+#[test]
+fn a_prompt_reported_after_its_call_ends_with_that_calls_result() {
+    let mut c = Conversation::default();
+    let mut feed = Feed::default();
+    let h = hook(run(1));
+    let src = transcript(run(1));
+    feed.authored(&mut c, T0, Author::Human, agent_requested(1));
+    let input = r#"{"command":"ls"}"#;
+    feed.agent(
+        &mut c,
+        &src,
+        T0 + 1,
+        AgentWhat::ToolCall {
+            call: argus_core::ids::ToolCallId("t1".into()),
+            name: ToolName("Bash".into()),
+            input_json: input.into(),
+            touches: Vec::new(),
+        },
+    );
+    let asked = AskedCall {
+        name: ToolName("Bash".into()),
+        input_json: input.into(),
+    };
+    feed.agent(
+        &mut c,
+        &h,
+        T0 + 2,
+        AgentWhat::PermissionWait { asked: Some(asked) },
+    );
+    feed.agent(&mut c, &src, T0 + 3, result("t1", false));
+    let (_, changed) = feed.agent(
+        &mut c,
+        &h,
+        T0 + 9,
+        AgentWhat::PermissionWait { asked: None },
+    );
+    assert!(changed);
 }
