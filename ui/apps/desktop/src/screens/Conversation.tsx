@@ -28,6 +28,8 @@ const SHOWN: Record<Show, (s: Said) => boolean> = {
 
 /** Outputs this long start folded; the rest start open. */
 const FOLD_LINES = 12;
+/** An input this short is the summary line and little more. */
+const BRIEF_LINES = 4;
 
 export function Conversation({ job }: { job: string }) {
   const api = useApi();
@@ -71,19 +73,18 @@ export function Conversation({ job }: { job: string }) {
             )}
             <ErrorNote error={view.error} />
             {view.entries.length === 0 && <p className="muted">Nothing yet. The agent's words appear here as it writes them.</p>}
-            {view.entries.map((entry) => (
-              <div key={entry.fact} className="stack">
-                {entry.fact === gapBefore && (
-                  <p role="note" className="row panel note">
-                    <span className="grow">More came in while you read older entries, so some entries above this line are not loaded.</span>
-                    <button type="button" onClick={view.newestOnly}>
-                      Show the newest only
-                    </button>
-                  </p>
-                )}
-                {SHOWN[show](entry.said) && <Entry job={job} entry={entry} now={now} agents={agents} showRun={runs.size > 1} />}
-              </div>
-            ))}
+            {view.entries.map((entry) => {
+              const gap = entry.fact === gapBefore && (
+                <p key={`gap:${entry.fact}`} role="note" className="row panel note">
+                  <span className="grow">More came in while you read older entries, so some entries above this line are not loaded.</span>
+                  <button type="button" onClick={view.newestOnly}>
+                    Show the newest only
+                  </button>
+                </p>
+              );
+              const shown = SHOWN[show](entry.said) && <Entry key={entry.fact} job={job} entry={entry} now={now} agents={agents} showRun={runs.size > 1} />;
+              return [gap, shown];
+            })}
             {follow.away && (
               <button type="button" className="main jump" onClick={follow.jump}>
                 Jump to the newest
@@ -166,7 +167,7 @@ function Body({ said }: { said: Said }) {
       return (
         <div className="stack tight">
           <p className="mono">{callSummary(said.input.text)}</p>
-          <Fold title="Input" clip={said.input} json />
+          <Fold title="Input" clip={said.input} json brief />
           {said.result !== null && <Fold title={said.result.ok ? "Output" : "Output (error)"} clip={said.result.output} bad={!said.result.ok} />}
         </div>
       );
@@ -199,12 +200,15 @@ function Words({ clip, className = "" }: { clip: Clip; className?: string }) {
   );
 }
 
-function Fold({ title, clip, json = false, bad = false }: { title: string; clip: Clip; json?: boolean; bad?: boolean }) {
+/** `brief`: the line above already says most of it (a call's input with one or two
+ * fields), so it starts folded. */
+function Fold({ title, clip, json = false, bad = false, brief = false }: { title: string; clip: Clip; json?: boolean; bad?: boolean; brief?: boolean }) {
   const text = json ? readable(clip.text) : clip.text;
   const lines = text.split("\n").length;
   const note = clipNote(clip);
+  const short = brief ? lines > BRIEF_LINES && lines <= FOLD_LINES : lines <= FOLD_LINES;
   return (
-    <details open={lines <= FOLD_LINES && clip.more === 0}>
+    <details open={short && clip.more === 0}>
       <summary>
         {title}
         <span className="muted small">
