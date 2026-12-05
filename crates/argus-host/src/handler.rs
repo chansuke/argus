@@ -3510,12 +3510,7 @@ exec cat >/dev/null
             Json::Arr(e) => e.clone(),
             other => panic!("{}", argus_json::write(other)),
         };
-        for _ in 0..200 {
-            if entries(&ask(None, 50)).len() == 5 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        until(&host, &job, |l| l.views().conversation().len() == 5);
         let page = ask(None, 50);
         let all = entries(&page);
         let kinds: Vec<&str> = all.iter().map(|e| text(e, &["said", "kind"])).collect();
