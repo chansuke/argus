@@ -243,6 +243,30 @@ describe("Conversation", () => {
     expect(screen.getAllByRole("article").map((a) => a.className.split(" ")[1])).toEqual(["Typed", "Prompt", "Thinking", "ToolCall", "Permission", "Interrupted", "Reply"]);
     expect(screen.queryByRole("button", { name: "Show earlier entries" })).toBeNull();
   });
+
+  it("offers a jump to the newest entry only when a newer one came while reading above", async () => {
+    const host = fakeHost();
+    let newest = talk.slice(4);
+    host.answer("conversation", (input) =>
+      (input as ConversationQuery).before === null ? { entries: newest, earlier: true, total: 7 } : { entries: talk.slice(0, 4), earlier: false, total: 7 },
+    );
+    const user = show(host, { screen: "conversation", job });
+    // The reader scrolls up, away from the end.
+    Object.defineProperty(document.documentElement, "scrollHeight", { configurable: true, value: 5000 });
+    act(() => {
+      window.dispatchEvent(new Event("scroll"));
+    });
+    await user.click(button("Show earlier entries"));
+    expect(screen.getAllByRole("article")).toHaveLength(7);
+    expect(screen.queryByRole("button", { name: "Jump to the newest" })).toBeNull();
+
+    newest = [...talk.slice(4), said(9, { kind: "Reply", text: clip("Done."), model: null })];
+    act(() => {
+      host.push("conversation", { entries: newest, earlier: true, total: 8 });
+    });
+    expect(button("Jump to the newest")).toBeTruthy();
+    Reflect.deleteProperty(document.documentElement, "scrollHeight");
+  });
 });
 
 describe("Review", () => {
