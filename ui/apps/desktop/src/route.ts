@@ -5,7 +5,7 @@ export type Route =
   | { screen: "glance" }
   | { screen: "new" }
   | { screen: "assets" }
-  | { screen: "job" | "review" | "checks" | "timeline"; job: string }
+  | { screen: "job" | "conversation" | "review" | "checks" | "timeline"; job: string }
   /** `tree`: the snapshot the human reviewed; `null` when the job has none. */
   | { screen: "decide"; job: string; tree: string | null }
   /** `fact`: the record to start from; `source`: a whole log from its start. */
@@ -40,6 +40,7 @@ export function parseRoute(hash: string): Route {
   if (head === "new" || head === "assets") return { screen: head };
   if (head !== "jobs" || job === undefined || job === "") return { screen: "glance" };
   switch (screen) {
+    case "conversation":
     case "review":
     case "checks":
     case "timeline":

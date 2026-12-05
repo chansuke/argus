@@ -44,6 +44,9 @@ function Start({ job }: { job: string }) {
           The edits that made the latest snapshot
         </RawLink>
       )}
+      <a className="tap" href={href({ screen: "conversation", job })}>
+        Any entry of the conversation
+      </a>
       <a className="tap" href={href({ screen: "timeline", job })}>
         Any event on the timeline
       </a>

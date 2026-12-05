@@ -4,6 +4,7 @@ import { ApiContext } from "./api";
 import { parseRoute, type Route } from "./route";
 import { Assets } from "./screens/Assets";
 import { Checks } from "./screens/Checks";
+import { Conversation } from "./screens/Conversation";
 import { Decide } from "./screens/Decide";
 import { Glance } from "./screens/Glance";
 import { JobDetail } from "./screens/JobDetail";
@@ -39,6 +40,8 @@ function Screen({ route }: { route: Route }) {
       return <Assets />;
     case "job":
       return <JobDetail job={route.job} />;
+    case "conversation":
+      return <Conversation job={route.job} />;
     case "review":
       return <Review job={route.job} />;
     case "decide":

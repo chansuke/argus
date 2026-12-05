@@ -1,12 +1,14 @@
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Attention, CheckCard, PermissionWait, Verdict } from "@argus/client";
+import type { Attention, CheckCard, ConversationEntry, ConversationPage, ConversationQuery, PermissionWait, Said, Verdict } from "@argus/client";
 import { App } from "../src/App";
 import { href, type Route } from "../src/route";
 import { ACK, fakeHost, overview, pulse, review, type FakeHost } from "./fake";
 
 afterEach(cleanup);
+// jsdom lays nothing out, so it has no scrolling to do.
+Element.prototype.scrollIntoView = () => {};
 
 function show(host: FakeHost, route: Route) {
   window.location.hash = href(route);
@@ -118,6 +120,23 @@ describe("Job", () => {
     expect(screen.getByRole("textbox", { name: "Send to the terminal" }).hasAttribute("disabled")).toBe(false);
   });
 
+  it("shows what the agent did last, one line each, and leads to the whole conversation", () => {
+    const host = fakeHost();
+    host.push("job", pulse({ agents: [agentRun] }));
+    host.push("conversation", { entries: talk.slice(3), earlier: true, total: 7 });
+    show(host, { screen: "job", job });
+    expect(host.inputs("conversation")[0]).toEqual({ job, before: null, limit: 6 });
+    const latest = screen.getByRole("region", { name: "Latest" });
+    const lines = within(latest).getAllByRole("article").map((a) => a.querySelector(".line")?.textContent);
+    expect(lines).toEqual([
+      "cargo test",
+      "Asked to use Bash: git push --force",
+      "Stopped in the middle of its turn; it waits to be told what to do instead",
+      "I stopped.",
+    ]);
+    expect(within(latest).getByRole("link", { name: "The whole conversation →" }).getAttribute("href")).toBe("#/jobs/j1/conversation");
+  });
+
   it("asks before it cancels a run", async () => {
     const host = fakeHost();
     const activity = { kind: "Thinking", since_ms: 1 } as const;
@@ -139,6 +158,90 @@ describe("Job", () => {
     expect(host.inputs("set_task")).toEqual([
       { job, task: "k1", parent: null, title: null, weight: null, status: { kind: "Done", result: null } },
     ]);
+  });
+});
+
+const clip = (text: string, more = 0) => ({ text, more });
+const said = (n: number, s: Said, over: Partial<ConversationEntry> = {}): ConversationEntry => ({
+  fact: `src-1:${String(n)}.0`,
+  cursor: `${String(n)}/src-1:${String(n)}.0`,
+  run: "r",
+  at_ms: n,
+  sidechain: false,
+  said: s,
+  ...over,
+});
+const talk: ConversationEntry[] = [
+  said(1, { kind: "Typed", by: "Host", text: "\x1b[B\r" }),
+  said(2, { kind: "Prompt", text: clip("Fix the retry") }),
+  said(3, { kind: "Thinking", text: clip("Look at the lease first") }),
+  said(4, {
+    kind: "ToolCall",
+    call: "t1",
+    name: "Bash",
+    input: clip('{"command":"cargo test","description":"run tests"}'),
+    result: { fact: "src-1:5.0", at_ms: 1404, ok: false, output: clip("test lease ... FAILED", 1200) },
+  }),
+  said(6, { kind: "Permission", tool: "Bash", input: clip('{"command":"git push --force"}') }),
+  said(7, { kind: "Interrupted" }),
+  said(8, { kind: "Reply", text: clip("I stopped.\nTell me what to do."), model: "opus" }),
+];
+const agentRun = {
+  run: "r",
+  agent: "Claude" as const,
+  model: "opus",
+  activity: { kind: "AwaitingHuman" as const, since_ms: 8, wait: { kind: "Interrupted" as const } },
+  calls_since_plan_change: 1,
+};
+
+describe("Conversation", () => {
+  it("shows every entry in the agent's own words, each call with its result", async () => {
+    const host = fakeHost();
+    host.push("conversation", { entries: talk, earlier: false, total: 7 } satisfies ConversationPage);
+    host.push("job", pulse({ agents: [agentRun] }));
+    const user = show(host, { screen: "conversation", job });
+    expect(host.inputs("conversation")[0]).toEqual({ job, before: null, limit: 60 });
+    const all = screen.getAllByRole("article");
+    expect(all).toHaveLength(7);
+    const entries = (i: number) => {
+      const e = all[i];
+      if (e === undefined) throw new Error(`no entry ${String(i)}`);
+      return e;
+    };
+    expect(within(entries(0)).getByText("argus pressed")).toBeTruthy();
+    expect(within(entries(0)).getByText("↓ ⏎")).toBeTruthy();
+    expect(within(entries(1)).getByText("Fix the retry")).toBeTruthy();
+    const call = entries(3);
+    expect(within(call).getByText("cargo test")).toBeTruthy();
+    expect(within(call).getByText("failed · 1.4s")).toBeTruthy();
+    expect(within(call).getByText(/"description": "run tests"/)).toBeTruthy();
+    expect(within(call).getByText("test lease ... FAILED")).toBeTruthy();
+    expect(within(call).getByText("1,200 more characters are in the raw log.")).toBeTruthy();
+    expect(within(call).getByRole("link", { name: "Raw →" }).getAttribute("href")).toBe("#/jobs/j1/raw/fact/src-1%3A4.0");
+    expect(within(entries(4)).getByText("Asked to use Bash: git push --force")).toBeTruthy();
+    // A reply is the agent's, named as the job screen names it, with every line kept.
+    expect(within(entries(6)).getByText("claude:opus")).toBeTruthy();
+    expect(entries(6).querySelector(".pre")?.textContent).toBe("I stopped.\nTell me what to do.");
+
+    await user.click(button("Messages only"));
+    const kept = screen.getAllByRole("article").map((a) => a.className.split(" ")[1]);
+    expect(kept).toEqual(["Typed", "Prompt", "Permission", "Interrupted", "Reply"]);
+  });
+
+  it("reads earlier entries from before the first one shown, and shows them first", async () => {
+    const host = fakeHost();
+    host.answer("conversation", (input) => {
+      const q = input as ConversationQuery;
+      return q.before === null
+        ? { entries: talk.slice(4), earlier: true, total: 7 }
+        : { entries: talk.slice(0, 4), earlier: false, total: 7 };
+    });
+    const user = show(host, { screen: "conversation", job });
+    expect(screen.getAllByRole("article")).toHaveLength(3);
+    await user.click(button("Show earlier entries"));
+    expect(host.inputs("conversation")).toContainEqual({ job, before: "6/src-1:6.0", limit: 100 });
+    expect(screen.getAllByRole("article").map((a) => a.className.split(" ")[1])).toEqual(["Typed", "Prompt", "Thinking", "ToolCall", "Permission", "Interrupted", "Reply"]);
+    expect(screen.queryByRole("button", { name: "Show earlier entries" })).toBeNull();
   });
 });
 

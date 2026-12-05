@@ -22,6 +22,10 @@ import { useCommand, useNow, useSubscription, type PermissionAsk } from "@argus/
 import { useApi } from "../api";
 import { ConfirmButton, ErrorNote, Field, JobPage, Loaded, Status } from "../parts";
 import { href } from "../route";
+import { Entry } from "./Conversation";
+
+/** Entries the job screen shows of the conversation. */
+const RECENT = 6;
 
 export function JobDetail({ job }: { job: string }) {
   const live = useSubscription(useApi().job, { job });
@@ -61,7 +65,10 @@ function Body({ detail }: { detail: Detail }) {
           <PermissionPanel key={`${a.run}:${String(a.since_ms)}`} job={card.job} ask={a} agent={card.agents.find((n) => n.run === a.run)} now={now} />
         ))}
       <div className="columns">
-        <Plan job={card.job} rows={detail.plan} />
+        <div className="wide stack">
+          <Recent job={card.job} agents={card.agents} now={now} />
+          <Plan job={card.job} rows={detail.plan} />
+        </div>
         <aside className="side stack">
           {card.agents.map((agent) => (
             <AgentPanel key={agent.run} job={card.job} agent={agent} now={now} />
@@ -89,6 +96,36 @@ function Body({ detail }: { detail: Detail }) {
         </aside>
       </div>
     </>
+  );
+}
+
+/** What the agents did last, live: the answer to "what is it doing now". */
+function Recent({ job, agents, now }: { job: string; agents: AgentNow[]; now: number }) {
+  const live = useSubscription(useApi().conversation, { job, before: null, limit: RECENT });
+  return (
+    <section aria-labelledby="recent" className="panel">
+      <div className="row">
+        <h2 id="recent" className="grow">
+          Latest
+        </h2>
+        <a className="tap" href={href({ screen: "conversation", job })}>
+          The whole conversation →
+        </a>
+      </div>
+      <Loaded live={live}>
+        {({ entries }) =>
+          entries.length === 0 ? (
+            <p className="muted">Nothing yet. What the agent says and runs appears here.</p>
+          ) : (
+            <div className="stack tight">
+              {entries.map((entry) => (
+                <Entry key={entry.fact} job={job} entry={entry} now={now} agents={agents} showRun={new Set(entries.map((e) => e.run)).size > 1} compact />
+              ))}
+            </div>
+          )
+        }
+      </Loaded>
+    </section>
   );
 }
 
