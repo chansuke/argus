@@ -344,6 +344,28 @@ impl<V: ViewSet> Ledger<V> {
         self.record(&header, frame.id, frame.stamp, frame.payload)
     }
 
+    /// Several stored frames, in the order asked. `raw` reads a log's frame index each
+    /// time it opens it; this opens each log once, so a screen of a hundred records from
+    /// one long session reads that session's index once.
+    pub fn raw_many(&self, ids: &[EventId]) -> Vec<Result<RawRecord, LedgerError>> {
+        let mut logs: BTreeMap<&ActorKey, Option<(LogReader, ActorHeader)>> = BTreeMap::new();
+        ids.iter()
+            .map(|id| {
+                let log = logs.entry(&id.actor).or_insert_with(|| {
+                    let reader = self.reader(&id.actor).ok()?;
+                    let header = parse_header(&id.actor, reader.header()).ok()?;
+                    Some((reader, header))
+                });
+                let Some((reader, header)) = log else {
+                    // Asked again so the error says why (pruned, missing, corrupt).
+                    return self.raw(id);
+                };
+                let frame = reader.get(id.seq)?;
+                self.record(header, frame.id, frame.stamp, frame.payload)
+            })
+            .collect()
+    }
+
     /// A page of one source in source order (the per-session raw log view).
     pub fn raw_page(
         &self,
