@@ -622,14 +622,13 @@ fn said(frames: &Frames, at: UnixMillis, fact: &FactId, entry: &conversation::En
     let event = match stored(frames, fact) {
         Ok(Stored::Agent(event)) => event,
         Ok(Stored::Typed(bytes)) => {
-            let by = match entry.kind {
-                K::Typed {
-                    by: conversation::Typist::Host,
-                } => Typist::Host,
-                _ => Typist::Human,
+            let K::Typed { by } = entry.kind else {
+                return Said::Unreadable {
+                    what: "input stored where the conversation has none".into(),
+                };
             };
             return Said::Typed {
-                by,
+                by: typist(by),
                 text: String::from_utf8_lossy(bytes).into_owned(),
             };
         }
@@ -680,6 +679,13 @@ fn said(frames: &Frames, at: UnixMillis, fact: &FactId, entry: &conversation::En
         (other, _) => Said::Unreadable {
             what: format!("not conversation: {other:?}"),
         },
+    }
+}
+
+fn typist(t: conversation::Typist) -> Typist {
+    match t {
+        conversation::Typist::Human => Typist::Human,
+        conversation::Typist::Host => Typist::Host,
     }
 }
 
