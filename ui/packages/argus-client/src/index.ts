@@ -5,6 +5,7 @@ export * from "./gen/api";
 export * from "./labels";
 export { RequestIds, requestId } from "./request-ids";
 export { laneRows, type LaneRow, type LaneSpan } from "./lanes";
+export * from "./conversation";
 import { OPS, type ArgusApi } from "./gen/api";
 
 /** What a transport must do. Two implementations, no op-specific code in either. */

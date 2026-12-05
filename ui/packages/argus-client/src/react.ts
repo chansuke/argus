@@ -1,6 +1,7 @@
 // React hooks shared by react-dom (desktop) and react-native (phone): no DOM APIs here.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ApiError, Attention, ReviewScreen } from "./gen/api";
+import type { ApiError, Attention, ConversationEntry, ConversationPage, ReviewScreen } from "./gen/api";
+import { joinPages } from "./conversation";
 import type { Client } from "./index";
 import { toApiError } from "./labels";
 import { RequestIds } from "./request-ids";
@@ -100,6 +101,82 @@ export function useQuery<I, O>(op: (input: I) => Promise<O>, input: I | null): {
     setTurn((t) => t + 1);
   }, []);
   return { live: state !== undefined && state.op === op && state.key === key ? state.live : LOADING, reload };
+}
+
+export interface ConversationView {
+  /** The newest page, live. */
+  live: Live<ConversationPage>;
+  /** Everything loaded, oldest first. */
+  entries: ConversationEntry[];
+  /** There is more before the first entry. */
+  earlier: boolean;
+  /** More than a page came while older pages were read, so some entries between the
+   * older pages and the newest one are not loaded. */
+  gap: boolean;
+  loadEarlier: () => void;
+  /** Drops the older pages: back to the newest one alone. */
+  newestOnly: () => void;
+  loadingEarlier: boolean;
+  error: ApiError | null;
+}
+
+/**
+ * A job's conversation: the newest `size` entries live, and older pages on request. Older
+ * pages are read once (they are history; the newest page carries what still changes).
+ */
+export function useConversation(api: Pick<Client, "conversation">, job: string, size = 60): ConversationView {
+  const live = useSubscription(api.conversation, { job, before: null, limit: size });
+  const [older, setOlder] = useState<{ job: string; entries: ConversationEntry[]; earlier: boolean; anchor: string }>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
+  const newest = live.kind === "ready" ? live.value : undefined;
+  const mine = older?.job === job ? older : undefined;
+  const first = mine?.entries[0] ?? newest?.entries[0];
+  const loadEarlier = useCallback(() => {
+    if (first === undefined || loading) return;
+    setLoading(true);
+    setError(null);
+    // The first value may come before `api.conversation` returns.
+    const sub: { done: boolean; close?: () => void } = { done: false };
+    const finish = () => {
+      sub.done = true;
+      setLoading(false);
+      sub.close?.();
+    };
+    const close = api.conversation(
+      { job, before: first.cursor, limit: 100 },
+      (page) => {
+        if (sub.done) return;
+        setOlder((o) => {
+          const kept = o?.job === job ? o : undefined;
+          return { job, entries: [...page.entries, ...(kept?.entries ?? [])], earlier: page.earlier, anchor: kept?.anchor ?? first.fact };
+        });
+        finish();
+      },
+      (e) => {
+        if (sub.done) return;
+        setError(toApiError(e));
+        finish();
+      },
+    );
+    if (sub.done) close();
+    else sub.close = close;
+  }, [api, job, first, loading]);
+  const newestOnly = useCallback(() => {
+    setOlder(undefined);
+  }, []);
+  const entries = joinPages(mine?.entries ?? [], newest?.entries ?? []);
+  const gap = mine !== undefined && newest !== undefined && newest.earlier && !newest.entries.some((e) => e.fact === mine.anchor);
+  return {
+    live,
+    entries,
+    earlier: mine !== undefined ? mine.earlier : (newest?.earlier ?? false),
+    gap,
+    loadEarlier,
+    newestOnly,
+    loadingEarlier: loading,
+    error,
+  };
 }
 
 export type PermissionAsk = Extract<Attention, { kind: "AwaitingPermission" }>;
