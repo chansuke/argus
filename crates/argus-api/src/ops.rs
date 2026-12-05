@@ -94,6 +94,9 @@ api! {
     // -- timeline / raw --
     query timeline(TimelineQuery) -> TimelinePage;
     query raw(RawQuery) -> RawPage;
+    /// What the job's agents said, thought, called, and were told, oldest first, each
+    /// tool call with its result. A page is the newest `limit` entries before `before`.
+    subscribe conversation(ConversationQuery) -> ConversationPage;
     // -- review & verification --
     subscribe review(JobRef) -> ReviewScreen;
     query presets(Empty) -> Presets;

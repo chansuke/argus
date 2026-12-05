@@ -24,10 +24,12 @@ use argus_core::models::AgentCli;
 use argus_core::models::{self, ModelChoice, ModelSet, PresetName, ReviewerChoice, UnknownPreset};
 use argus_core::period::Period;
 use argus_core::period::{BucketWidth, Window};
-use argus_core::source::{PlanStatus, SourceKind, SourceMeta, SourceOrigin};
+use argus_core::source::{
+    AgentWhat, Observation, PlanStatus, SourceKind, SourceMeta, SourceOrigin,
+};
 use argus_core::views::packet::{self, PacketConfig};
 use argus_core::views::{
-    GateState, MetaViews, checks, glance, insights, progress, review, stats, timeline,
+    GateState, MetaViews, checks, conversation, glance, insights, progress, review, stats, timeline,
 };
 use argus_json::Json;
 use argus_log::{EventId, Seq};
@@ -117,6 +119,9 @@ fn anchor(input: AnchorInput) -> Result<Anchor, ApiError> {
 }
 
 const RAW_PAGE_MAX: u16 = 500;
+const CONVERSATION_PAGE_MAX: u16 = 200;
+/// Characters of one text a conversation entry carries; the raw log has the rest.
+const CLIP_CHARS: usize = 20_000;
 const REVIEW_TRIES: usize = 3;
 
 /// `None` when `diff` is not of the current head (it moved): read again.
@@ -535,6 +540,153 @@ fn raw_record(r: argus_core::ledger::RawRecord) -> RawRecord {
         is_utf8,
         repeat,
         reading,
+    }
+}
+
+fn clip(text: &str) -> Clip {
+    match text.char_indices().nth(CLIP_CHARS) {
+        Some((cut, _)) => Clip {
+            text: text[..cut].to_owned(),
+            more: u32::try_from(text[cut..].chars().count()).unwrap_or(u32::MAX),
+        },
+        None => Clip {
+            text: text.to_owned(),
+            more: 0,
+        },
+    }
+}
+
+/// `<at_ms>/<fact>`: where an entry sorts, so a page can start before it.
+fn conversation_cursor(at: UnixMillis, fact: &FactId) -> String {
+    format!("{}/{fact}", at.0)
+}
+
+fn parse_conversation_cursor(s: &str) -> Result<(UnixMillis, FactId), ApiError> {
+    let bad = || ApiError::BadInput {
+        path: "before".into(),
+        what: format!("not an entry cursor: {s:?}"),
+    };
+    let (at, fact) = s.split_once('/').ok_or_else(bad)?;
+    let at = at.parse().map_err(|_| bad())?;
+    Ok((UnixMillis(at), FactId::parse(fact).ok_or_else(bad)?))
+}
+
+type Frames = std::collections::BTreeMap<EventId, Result<argus_core::ledger::RawRecord, String>>;
+
+/// What one fact says, read back from its stored frame.
+enum Stored<'a> {
+    Agent(&'a argus_core::source::AgentEvent),
+    Typed(&'a [u8]),
+}
+
+fn stored<'a>(frames: &'a Frames, fact: &FactId) -> Result<Stored<'a>, String> {
+    let record = frames
+        .get(&fact.event)
+        .ok_or_else(|| "not read".to_owned())?
+        .as_ref()
+        .map_err(Clone::clone)?;
+    match &record.reading {
+        Reading::Observed { decoded, .. } => match decoded.iter().nth(usize::from(fact.part)) {
+            Some(Observation::Agent(event)) => Ok(Stored::Agent(event)),
+            _ => Err("the stored record no longer reads as this entry".into()),
+        },
+        Reading::Authored {
+            event: Event::RunInput { bytes, .. },
+            ..
+        } => Ok(Stored::Typed(bytes)),
+        Reading::Authored { .. } => Err("not an input".into()),
+    }
+}
+
+fn tool_output(frames: &Frames, fact: &FactId, fallback_at: UnixMillis) -> Option<ToolOutput> {
+    let Ok(Stored::Agent(event)) = stored(frames, fact) else {
+        return None;
+    };
+    let AgentWhat::ToolResult {
+        is_error, output, ..
+    } = &event.what
+    else {
+        return None;
+    };
+    Some(ToolOutput {
+        fact: fact.to_string(),
+        at_ms: event.at.unwrap_or(fallback_at).0,
+        ok: !is_error,
+        output: clip(output),
+    })
+}
+
+/// An entry in the agent's own words.
+fn said(frames: &Frames, at: UnixMillis, fact: &FactId, entry: &conversation::Entry) -> Said {
+    use conversation::EntryKind as K;
+    let event = match stored(frames, fact) {
+        Ok(Stored::Agent(event)) => event,
+        Ok(Stored::Typed(bytes)) => {
+            let by = match entry.kind {
+                K::Typed {
+                    by: conversation::Typist::Host,
+                } => Typist::Host,
+                _ => Typist::Human,
+            };
+            return Said::Typed {
+                by,
+                text: String::from_utf8_lossy(bytes).into_owned(),
+            };
+        }
+        Err(what) => return Said::Unreadable { what },
+    };
+    match (&event.what, &entry.kind) {
+        (AgentWhat::Prompt { text }, _) => Said::Prompt { text: clip(text) },
+        (AgentWhat::Reply { text, model }, _) => Said::Reply {
+            text: clip(text),
+            model: model.as_ref().map(|m| m.0.clone()),
+        },
+        (AgentWhat::Thinking { text }, _) => Said::Thinking { text: clip(text) },
+        (
+            AgentWhat::ToolCall {
+                call,
+                name,
+                input_json,
+                ..
+            },
+            K::ToolCall { result },
+        ) => Said::ToolCall {
+            call: call.0.clone(),
+            name: name.0.clone(),
+            input: clip(input_json),
+            result: result.as_ref().and_then(|r| tool_output(frames, r, at)),
+        },
+        (AgentWhat::ToolResult { call, .. }, _) => match tool_output(frames, fact, at) {
+            Some(output) => Said::ToolResult {
+                call: call.0.clone(),
+                output,
+            },
+            None => Said::Unreadable {
+                what: "a tool result that does not read".into(),
+            },
+        },
+        (AgentWhat::PermissionWait { asked }, _) => Said::Permission {
+            tool: asked.as_ref().map(|a| a.name.0.clone()),
+            input: asked.as_ref().map(|a| clip(&a.input_json)),
+        },
+        (AgentWhat::Interrupted, _) => Said::Interrupted {},
+        (AgentWhat::TurnEnded { stop_reason }, _) => Said::TurnEnded {
+            stop_reason: stop_reason.clone(),
+        },
+        (AgentWhat::Result { text, is_error }, _) => Said::Result {
+            text: clip(text),
+            ok: !is_error,
+        },
+        (other, _) => Said::Unreadable {
+            what: format!("not conversation: {other:?}"),
+        },
+    }
+}
+
+fn frame_error(e: LedgerError) -> String {
+    match e {
+        LedgerError::Pruned(_) => "its log was removed to save space".into(),
+        other => format!("{other:?}"),
     }
 }
 
@@ -1139,6 +1291,67 @@ impl Handler for ApiHandler<'_> {
                 })
             }
         })
+    }
+    /// The newest `limit` entries of the job's conversation before `before`. Each word is
+    /// read from the stored frames, each log once (`Ledger::raw_many`).
+    fn conversation(
+        &mut self,
+        caller: &Caller,
+        input: ConversationQuery,
+    ) -> Result<ConversationPage, ApiError> {
+        let (_, handle) = self.job_handle(&input.job)?;
+        if input.limit == 0 || input.limit > CONVERSATION_PAGE_MAX {
+            return Err(ApiError::BadInput {
+                path: "limit".into(),
+                what: format!("between 1 and {CONVERSATION_PAGE_MAX}"),
+            });
+        }
+        let before = input
+            .before
+            .as_deref()
+            .map(parse_conversation_cursor)
+            .transpose()?;
+        let limit = usize::from(input.limit);
+        let page = handle.read(&mut self.deps, move |l| {
+            let view = l.views().conversation();
+            let page = view.page(before.as_ref().map(|(at, f)| (*at, f)), limit);
+            let mut wanted: Vec<EventId> = Vec::new();
+            for (_, fact, entry) in &page.entries {
+                wanted.push(fact.event.clone());
+                if let conversation::EntryKind::ToolCall {
+                    result: Some(result),
+                } = &entry.kind
+                {
+                    wanted.push(result.event.clone());
+                }
+            }
+            wanted.sort();
+            wanted.dedup();
+            let read = l.raw_many(&wanted);
+            let frames: Frames = wanted
+                .into_iter()
+                .zip(read)
+                .map(|(id, r)| (id, r.map_err(frame_error)))
+                .collect();
+            let entries = page
+                .entries
+                .iter()
+                .map(|(at, fact, entry)| ConversationEntry {
+                    fact: fact.to_string(),
+                    cursor: conversation_cursor(*at, fact),
+                    run: entry.run.0.to_string(),
+                    at_ms: at.0,
+                    sidechain: entry.sidechain,
+                    said: said(&frames, *at, fact, entry),
+                })
+                .collect();
+            ConversationPage {
+                entries,
+                earlier: page.earlier,
+                total: u32::try_from(view.len()).unwrap_or(u32::MAX),
+            }
+        });
+        Ok(page)
     }
     /// The review packet as a screen. Two short reads with git between them, so the
     /// job's sequencer is never held while git runs; a snapshot landing in between
@@ -1886,6 +2099,9 @@ mod tests {
     use argus_json::{Json, parse};
 
     use crate::Host;
+    use argus_core::source::SourceKind;
+
+    use super::CLIP_CHARS;
 
     fn scratch() -> PathBuf {
         static N: AtomicU32 = AtomicU32::new(0);
@@ -3235,8 +3451,13 @@ exec cat >/dev/null
 
     /// Records `lines` as a plain-text source of the job's agent run; returns its id.
     fn feed_source(host: &Host, job: &str, lines: &[&str]) -> String {
+        feed_kind(host, job, SourceKind::PlainText, lines)
+    }
+
+    /// Records `lines` as a source of `kind` of the job's agent run; returns its id.
+    fn feed_kind(host: &Host, job: &str, kind: SourceKind, lines: &[&str]) -> String {
         use argus_core::ids::{Attempt, Id128, JobId, RunId};
-        use argus_core::source::{RawFrame, SourceKind, SourceMeta, SourceOrigin};
+        use argus_core::source::{RawFrame, SourceMeta, SourceOrigin};
         let id = JobId(Id128::parse(job).unwrap());
         let handle = host.inner.job(id).unwrap();
         let run = RunId(Id128::derive("agent", &id.0.0.to_le_bytes()));
@@ -3246,7 +3467,7 @@ exec cat >/dev/null
             id: SourceMeta::derive_id(run, Attempt(0), &origin),
             run,
             attempt: Attempt(0),
-            kind: SourceKind::PlainText,
+            kind,
             origin,
         };
         let source = meta.id;
@@ -3265,6 +3486,82 @@ exec cat >/dev/null
             .collect();
         crate::ledger_thread::observe(&handle.sender(), source, frames);
         source.0.to_string()
+    }
+
+    #[test]
+    fn the_conversation_shows_every_word_with_each_call_beside_its_result() {
+        let (host, _root, repo) = host();
+        let job = start(&host, &repo, "req-conv");
+        let long = "x".repeat(CLIP_CHARS + 5);
+        let lines = [
+            r#"{"type":"user","uuid":"u1","timestamp":"2026-12-01T00:00:01.000Z","message":{"role":"user","content":"fix it"}}"#.to_owned() + "\n",
+            r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-12-01T00:00:02.000Z","message":{"id":"m1","model":"opus","content":[{"type":"thinking","thinking":"look first"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#.to_owned() + "\n",
+            format!(r#"{{"type":"user","uuid":"u2","parentUuid":"a1","timestamp":"2026-12-01T00:00:03.000Z","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"{long}"}}]}}}}"#) + "\n",
+            r#"{"type":"assistant","uuid":"a2","parentUuid":"u2","timestamp":"2026-12-01T00:00:04.000Z","message":{"id":"m2","model":"opus","content":[{"type":"text","text":"done\nall of it"}],"stop_reason":"end_turn"}}"#.to_owned() + "\n",
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        feed_kind(&host, &job, SourceKind::ClaudeTranscript, &lines);
+        let ask = |before: Option<&str>, limit: u16| {
+            let before = before.map_or("null".to_owned(), |b| format!("\"{b}\""));
+            let input = format!(r#"{{"job":"{job}","before":{before},"limit":{limit}}}"#);
+            call(&host, &Caller::Local, "conversation", &input).unwrap()
+        };
+        let entries = |page: &Json| match get(page, "entries") {
+            Json::Arr(e) => e.clone(),
+            other => panic!("{}", argus_json::write(other)),
+        };
+        for _ in 0..200 {
+            if entries(&ask(None, 50)).len() == 5 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let page = ask(None, 50);
+        let all = entries(&page);
+        let kinds: Vec<&str> = all.iter().map(|e| text(e, &["said", "kind"])).collect();
+        assert_eq!(
+            kinds,
+            ["Prompt", "Thinking", "ToolCall", "Reply", "TurnEnded"]
+        );
+        assert_eq!(text(&all[0], &["said", "text", "text"]), "fix it");
+        assert_eq!(text(&all[1], &["said", "text", "text"]), "look first");
+        let tool = get(&all[2], "said");
+        assert_eq!(text(tool, &["name"]), "Bash");
+        assert_eq!(text(tool, &["input", "text"]), r#"{"command":"ls"}"#);
+        let result = get(tool, "result");
+        assert_eq!(get(result, "ok"), &Json::Bool(true));
+        assert_eq!(text(result, &["output", "text"]), &long[..CLIP_CHARS]);
+        assert_eq!(
+            get(get(result, "output"), "more"),
+            &Json::Num(argus_json::Number::from_u64(5))
+        );
+        assert_eq!(
+            text(&all[3], &["said", "text", "text"]),
+            "done\nall of it",
+            "never cut to a line"
+        );
+        assert_eq!(text(&all[3], &["said", "model"]), "opus");
+        assert_eq!(get(&page, "earlier"), &Json::Bool(false));
+        assert_eq!(
+            get(&page, "total"),
+            &Json::Num(argus_json::Number::from_u64(5))
+        );
+
+        // Paging back from the reply gives what came before it.
+        let newest = ask(None, 2);
+        assert_eq!(get(&newest, "earlier"), &Json::Bool(true));
+        let first = entries(&newest)[0].clone();
+        assert_eq!(text(&first, &["said", "kind"]), "Reply");
+        let older = ask(Some(text(&first, &["cursor"])), 50);
+        let older = entries(&older);
+        let kinds: Vec<&str> = older.iter().map(|e| text(e, &["said", "kind"])).collect();
+        assert_eq!(kinds, ["Prompt", "Thinking", "ToolCall"]);
+        let bad = format!(r#"{{"job":"{job}","before":"nope","limit":5}}"#);
+        assert!(matches!(
+            call(&host, &Caller::Local, "conversation", &bad),
+            Err(ApiError::BadInput { .. })
+        ));
+        host.shutdown();
     }
 
     fn records(page: &Json) -> Vec<&str> {
