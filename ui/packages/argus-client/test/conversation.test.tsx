@@ -9,6 +9,7 @@ import {
   keysText,
   saidLabel,
   span,
+  UNSAID_THOUGHT,
   type CallState,
   type ConversationEntry,
   type ConversationPage,
@@ -73,6 +74,10 @@ describe("conversation words", () => {
     expect(entryLine({ kind: "Permission", tool: null, input: null })).toBe("Asked for permission without saying for what");
     expect(entryLine({ kind: "Permission", tool: "Bash", input: clip('{"command":"ls"}') })).toBe("Asked to use Bash: ls");
     expect(entryLine({ kind: "Interrupted" })).toBe("Interrupted in the middle of its turn");
+    // Claude Code 2.1.329 records a thinking block with its signature and an empty text.
+    expect(entryLine({ kind: "Thinking", text: clip("") })).toBe(UNSAID_THOUGHT);
+    expect(entryLine({ kind: "Thinking", text: clip(" \n") })).toBe(UNSAID_THOUGHT);
+    expect(entryLine({ kind: "Thinking", text: clip("plan") })).toBe("plan");
     expect(entryLine({ kind: "Typed", by: "Host", text: clip("\x1b[B"), utf8: true })).toBe("↓");
     expect(saidLabel({ kind: "Typed", by: "Host", text: clip(""), utf8: true }).text).toBe("argus pressed");
   });

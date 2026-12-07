@@ -9,6 +9,7 @@ import {
   keysText,
   readable,
   saidLabel,
+  thoughtShown,
   type AgentNow,
   type CallState,
   type ConversationEntry,
@@ -120,13 +121,22 @@ function Ended({ state }: { state: CallState }) {
 function Whole({ said }: { said: Said }) {
   const note = (n: string | null) => (cutNote(n) === null ? null : <Note>{cutNote(n)}</Note>);
   switch (said.kind) {
+    case "Thinking":
+      if (!thoughtShown(said)) return <Text style={styles.soft}>{entryLine(said)}</Text>;
+      return (
+        <>
+          <Text selectable style={styles.soft}>
+            {said.text.text}
+          </Text>
+          {note(clipNote(said.text))}
+        </>
+      );
     case "Prompt":
     case "Reply":
-    case "Thinking":
     case "Result":
       return (
         <>
-          <Text selectable style={said.kind === "Thinking" ? styles.soft : styles.text}>
+          <Text selectable style={styles.text}>
             {said.text.text}
           </Text>
           {note(clipNote(said.text))}

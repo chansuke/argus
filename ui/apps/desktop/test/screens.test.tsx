@@ -256,6 +256,15 @@ describe("Conversation", () => {
     expect(gone && within(gone).getByRole("link", { name: "Result in the raw log →" }).getAttribute("href")).toBe("#/jobs/j1/raw/fact/src-2%3A3.0");
   });
 
+  it("says a thought was kept without its words instead of showing an empty entry", () => {
+    const host = fakeHost();
+    // As Claude Code 2.1.329 records it: a signature and an empty text.
+    host.answer("conversation", pager(() => [said(1, { kind: "Thinking", text: clip("") })]));
+    show(host, { screen: "conversation", job });
+    const [thought] = screen.getAllByRole("article");
+    expect(thought && within(thought).getByText("Thought here; the agent's log keeps none of the words.")).toBeTruthy();
+  });
+
   it("shows a new entry as it comes", () => {
     const host = fakeHost();
     let list = talk;
