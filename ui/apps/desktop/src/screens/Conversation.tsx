@@ -8,6 +8,7 @@ import {
   keysText,
   readable,
   saidLabel,
+  thoughtShown,
   type AgentNow,
   type CallState,
   type Clip,
@@ -198,7 +199,7 @@ function Body({ job, said }: { job: string; said: Said }) {
     case "Result":
       return <Words clip={said.text} />;
     case "Thinking":
-      return <Words clip={said.text} className="soft" />;
+      return thoughtShown(said) ? <Words clip={said.text} className="soft" /> : <p className="soft small">{entryLine(said)}</p>;
     case "ToolCall":
       return (
         <div className="stack tight">

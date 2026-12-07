@@ -115,13 +115,23 @@ export function keysText(text: string): string {
   return out.join(" ");
 }
 
+/** What a thinking entry says when the agent kept none of its words: Claude Code records
+ * a thinking block's signature with an empty text. */
+export const UNSAID_THOUGHT = "Thought here; the agent's log keeps none of the words.";
+
+/** Whether a thinking entry has words to show. */
+export function thoughtShown(said: Said): boolean {
+  return said.kind !== "Thinking" || said.text.text.trim() !== "";
+}
+
 /** The main text of an entry, as one line for a short list. */
 export function entryLine(said: Said): string {
   const line = (text: string) => text.split("\n").find((l) => l.trim() !== "")?.trim() ?? "";
   switch (said.kind) {
+    case "Thinking":
+      return thoughtShown(said) ? line(said.text.text) : UNSAID_THOUGHT;
     case "Prompt":
     case "Reply":
-    case "Thinking":
     case "Result":
       return line(said.text.text);
     case "ToolCall":
