@@ -52,6 +52,12 @@ export default function Review() {
       }
     >
       <ConnectionNote />
+      <Button
+        text="What led here"
+        onPress={() => {
+          router.push({ pathname: "/jobs/[job]/conversation", params: { job } });
+        }}
+      />
       {newer && (
         <Panel tone="note">
           <Body>A newer snapshot arrived. You are still reading the older one.</Body>
