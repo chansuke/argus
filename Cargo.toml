@@ -15,7 +15,7 @@ exclude = ["crates/argus-app"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-license = "MIT"
+license = "0BSD"
 
 # std only: no third-party dependencies in workspace members.
 
