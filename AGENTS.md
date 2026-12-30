@@ -3,8 +3,7 @@
 Read [docs/design/RATIONALE.md](docs/design/RATIONALE.md) for why argus is
 shaped this way, [docs/architecture.md](docs/architecture.md) for the crates
 and the layers of `argus-core`, and [docs/feature-map.md](docs/feature-map.md)
-for the names of features and where each one lives. Use those names in commits
-and pull requests. Reviewers read [REVIEW.md](REVIEW.md).
+for the names of features and where each one lives. Use those names in commits. Reviewers read [REVIEW.md](REVIEW.md).
 
 The checks hold the rules. `crates/argus-core/tests/architecture.rs` checks
 the module layers, the pure modules, and the crate graph. `clippy.toml` and
