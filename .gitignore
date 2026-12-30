@@ -1,4 +1,6 @@
 /target
+# argus-app is outside the workspace, so it builds into its own target
+/crates/argus-app/target/
 node_modules/
 /.direnv
 /result*
