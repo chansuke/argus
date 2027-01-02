@@ -4,7 +4,6 @@
 //! Tokens live in memory only: a restarted host abandons the runs that held them.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::sync::{Arc, Mutex};
 
 use argus_core::ids::RunId;
@@ -56,10 +55,17 @@ pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// 256 random bits from the kernel, as 64 hex digits.
+#[cfg(unix)]
 pub(crate) fn random_hex() -> std::io::Result<String> {
+    use std::io::Read;
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(windows)]
+pub(crate) fn random_hex() -> std::io::Result<String> {
+    Ok(argus_api::local::new_token())
 }
 
 #[cfg(test)]

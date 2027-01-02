@@ -8,7 +8,6 @@
 //! reach it. The ledger learns of the stop on the next start, which abandons or retries
 //! the run as for any interrupted attempt.
 
-use std::os::unix::process::CommandExt;
 use std::process::{Child, Stdio};
 use std::time::Duration;
 
@@ -37,15 +36,39 @@ impl Reaper {
     /// that fires sends SIGTERM to the group and to the groups of the leader's
     /// children (a PTY program leads its own), then SIGKILL after `grace`.
     pub(crate) fn watch(pgid: u32, grace: Duration) -> std::io::Result<Reaper> {
-        let watchdog = crate::proc::command("sh")
-            .args(["-c", WATCH, "argus-reaper"])
-            .arg(pgid.to_string())
-            .arg(grace.as_secs().max(1).to_string())
+        let mut command = {
+            #[cfg(unix)]
+            {
+                let _ = grace;
+                let mut c = crate::proc::command("sh");
+                c.args(["-c", WATCH, "argus-reaper"])
+                    .arg(pgid.to_string())
+                    .arg(grace.as_secs().max(1).to_string());
+                c
+            }
+            #[cfg(windows)]
+            {
+                let _ = grace;
+                let watch = format!(
+                    "$line = [Console]::In.ReadLine(); if ($null -ne $line) {{ exit 0 }}; & taskkill.exe /PID {pgid} /T /F 2>$null | Out-Null; if (Get-Process -Id {pgid} -ErrorAction SilentlyContinue) {{ Stop-Process -Id {pgid} -Force -ErrorAction SilentlyContinue }}; exit 0"
+                );
+                let mut c = crate::proc::command("powershell.exe");
+                c.args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &watch,
+                ]);
+                c
+            }
+        };
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()?;
+            .stderr(Stdio::null());
+        crate::proc::isolate(&mut command);
+        let watchdog = command.spawn()?;
         Ok(Reaper { watchdog })
     }
 
@@ -59,9 +82,10 @@ impl Reaper {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::process::CommandExt;
     use std::os::unix::process::ExitStatusExt;
 
     /// A stand-in for an agent: its own process group, as runs have.
@@ -98,6 +122,62 @@ mod tests {
         reaper.release();
         assert_eq!(agent.try_wait().unwrap(), None);
         // One pid, never a group.
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn agent() -> Child {
+        crate::proc::command("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_until_exited(agent: &mut Child) -> std::process::ExitStatus {
+        let deadline = crate::clock::monotonic() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = agent.try_wait().unwrap() {
+                return status;
+            }
+            if crate::clock::monotonic() >= deadline {
+                let _ = agent.kill();
+                panic!("the run was not stopped by the watchdog");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn a_run_is_stopped_when_the_host_is_gone() {
+        let mut agent = agent();
+        let mut reaper = Reaper::watch(agent.id(), Duration::from_secs(1)).unwrap();
+        // The host dying closes its end of the pipe without a line.
+        drop(reaper.watchdog.stdin.take());
+        assert!(reaper.watchdog.wait().unwrap().success());
+        let status = wait_until_exited(&mut agent);
+        assert!(!status.success(), "{status:?}");
+    }
+
+    #[test]
+    fn a_released_run_is_left_alone() {
+        let mut agent = agent();
+        let reaper = Reaper::watch(agent.id(), Duration::from_secs(1)).unwrap();
+        reaper.release();
+        assert_eq!(agent.try_wait().unwrap(), None);
         agent.kill().unwrap();
         agent.wait().unwrap();
     }

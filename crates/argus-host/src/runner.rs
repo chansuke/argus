@@ -2,7 +2,6 @@
 //! nothing about any particular tool (that is `argus_core::adapters`, reached via `plan`).
 
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::process::Stdio;
@@ -263,8 +262,11 @@ fn run_process(
 }
 
 fn outcome_of(ended: &Ended) -> RunOutcome {
-    use std::os::unix::process::ExitStatusExt;
-    match (ended.cancelled, ended.status.code(), ended.status.signal()) {
+    match (
+        ended.cancelled,
+        ended.status.code(),
+        proc::terminating_signal(&ended.status),
+    ) {
         (true, _, signal) => RunOutcome::Killed {
             signal: signal.unwrap_or(15),
             cancelled: true,
@@ -428,7 +430,7 @@ pub(crate) fn spawn_capture(
     let err = open_source(ledger, env, SourceOrigin::Stderr, spec.stderr)?;
 
     // Its own process group, so a stop reaches what it started too.
-    command.process_group(0);
+    proc::isolate(&mut command);
     let mut child = command.spawn()?;
     let pgid = child.id();
     // Stops the run if the host dies before it does (`reaper.rs`). A run argus could not
@@ -513,6 +515,10 @@ pub(crate) fn spawn_capture(
                     .into_iter()
                     .for_each(|c| signal_group(c, "KILL"));
                 signal_group(pgid, "KILL");
+                // `taskkill /T` may be unavailable in a restricted session; the direct
+                // child is still ours to stop.
+                #[cfg(windows)]
+                let _ = child.kill();
                 break child.wait()?;
             }
             Some(_) => {}
@@ -534,13 +540,28 @@ pub(crate) fn spawn_capture(
 }
 
 /// Direct children of `pid` (Linux `/proc`); empty once it has none or is gone.
+#[cfg(unix)]
 fn children(pid: u32) -> Vec<u32> {
-    let path = format!("/proc/{pid}/task/{pid}/children");
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .split_whitespace()
-        .filter_map(|c| c.parse().ok())
-        .collect()
+    #[cfg(target_os = "linux")]
+    {
+        let path = format!("/proc/{pid}/task/{pid}/children");
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|c| c.parse().ok())
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+fn children(pid: u32) -> Vec<u32> {
+    let _ = pid;
+    Vec::new()
 }
 
 /// Whether `pgid` may be signalled as a group. `kill -- -0` means the caller's own group
@@ -554,7 +575,24 @@ fn may_signal(pgid: u32, own_group: Option<u32>) -> bool {
 /// This process's group (`/proc/self/stat` field 5; the name in field 2 may hold spaces
 /// and parentheses, so fields are counted after the last `)`).
 fn own_group() -> Option<u32> {
-    parse_pgrp(&std::fs::read_to_string("/proc/self/stat").ok()?)
+    #[cfg(target_os = "linux")]
+    {
+        parse_pgrp(&std::fs::read_to_string("/proc/self/stat").ok()?)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let out = proc::command("ps")
+            .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
 }
 
 fn parse_pgrp(stat: &str) -> Option<u32> {
@@ -565,16 +603,36 @@ fn parse_pgrp(stat: &str) -> Option<u32> {
 
 /// `kill -<signal> -<pgid>`: std can only SIGKILL one process, not ask a group to exit.
 fn signal_group(pgid: u32, signal: &str) {
-    if !may_signal(pgid, own_group()) {
-        return;
+    #[cfg(windows)]
+    {
+        if pgid <= 1 {
+            return;
+        }
+        let force = signal == "KILL";
+        let mut args = vec!["/PID".to_owned(), pgid.to_string(), "/T".to_owned()];
+        if force {
+            args.push("/F".to_owned());
+        }
+        let _ = proc::command("taskkill.exe")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
-    let _ = proc::command("kill")
-        .arg(format!("-{signal}"))
-        .arg("--")
-        .arg(format!("-{pgid}"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    #[cfg(unix)]
+    {
+        if !may_signal(pgid, own_group()) {
+            return;
+        }
+        let _ = proc::command("kill")
+            .arg(format!("-{signal}"))
+            .arg("--")
+            .arg(format!("-{pgid}"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 fn open_source(
@@ -667,7 +725,7 @@ fn answer_startup(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::ledger_thread::testing::{Received, bytes, fake_ledger};
@@ -1841,5 +1899,120 @@ mod tests {
             "{outcome:?}"
         );
         let _ = texts;
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::ledger_thread::testing::{Received, bytes, fake_ledger};
+    use argus_core::command::{SNAPSHOT_DENY, ToolPaths, Workdir};
+    use argus_core::ids::{Attempt, Id128};
+    use argus_core::source::{SourceKind, SourceOrigin};
+
+    fn env() -> PlanEnv {
+        PlanEnv {
+            job: None,
+            run: RunId(Id128(1)),
+            attempt: Attempt(0),
+            socket: PathBuf::from(r"C:\argus\endpoint"),
+            tools: ToolPaths {
+                claude: "claude".into(),
+                codex: "codex".into(),
+                java: "java".into(),
+                tla2tools_jar: "tla2tools.jar".into(),
+                tlars: "tlars".into(),
+                lake: "lake".into(),
+                eas: "eas".into(),
+                argus: "argus".into(),
+                script: "script".into(),
+            },
+            snapshot_deny: SNAPSHOT_DENY.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn cmd(script: &str) -> CommandSpec {
+        CommandSpec {
+            program: "cmd.exe".into(),
+            args: vec!["/D".into(), "/S".into(), "/C".into(), script.into()],
+            env: Vec::new(),
+            workdir: Workdir::Home,
+            cwd: None,
+            stdin: None,
+            stdout: SourceKind::PlainText,
+            stderr: SourceKind::PlainText,
+            terminal: false,
+            watch: Vec::new(),
+            artifacts: false,
+            timeout: None,
+            startup: None,
+        }
+    }
+
+    fn control(grace: Duration) -> (Sender<()>, Control) {
+        let (tx, cancel) = mpsc::channel();
+        (
+            tx,
+            Control {
+                cancel,
+                grace,
+                input: None,
+            },
+        )
+    }
+
+    fn by_origin(got: &Received, origin: SourceOrigin) -> Vec<u8> {
+        got.sources
+            .values()
+            .find(|(meta, _)| meta.origin == origin)
+            .map(|(_, frames)| bytes(frames).concat())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn windows_runs_capture_stdout_stderr_and_the_exit_code() {
+        let (ledger, thread) = fake_ledger();
+        let (_cancel, mut control) = control(Duration::from_secs(5));
+        let spec = cmd("echo out& echo err>&2& exit /b 4");
+        let ended = spawn_capture(&spec, Path::new("."), &env(), &ledger, &mut control).unwrap();
+        drop(ledger);
+        let got = thread.join().unwrap();
+        assert_eq!(ended.status.code(), Some(4));
+        assert!(!ended.cancelled);
+        let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+        assert_eq!(text(by_origin(&got, SourceOrigin::Stdout)), "out\n");
+        assert_eq!(text(by_origin(&got, SourceOrigin::Stderr)), "err\n");
+    }
+
+    #[test]
+    fn a_cancelled_windows_run_is_stopped_and_its_children_do_not_outlive_it() {
+        let (ledger, thread) = fake_ledger();
+        let (cancel, mut control) = control(Duration::from_millis(300));
+        let mut spec = cmd("");
+        spec.program = "powershell.exe".into();
+        spec.args = [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]
+        .map(String::from)
+        .to_vec();
+        let started = clock::monotonic();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = cancel.send(());
+        });
+        let ended = spawn_capture(&spec, Path::new("."), &env(), &ledger, &mut control).unwrap();
+        canceller.join().unwrap();
+        drop(ledger);
+        let _ = thread.join();
+        assert!(ended.cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }
