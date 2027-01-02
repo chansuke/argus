@@ -127,6 +127,7 @@ summary { min-height: 44px; display: flex; align-items: center; cursor: pointer;
 .nav { flex: 1 1 200px; max-width: 232px; padding: 20px 14px; border-right: 1px solid var(--line); background: var(--side); display: flex; flex-direction: column; gap: 4px; }
 .nav a { min-height: 44px; padding: 10px; border-radius: 8px; display: flex; align-items: center; justify-content: space-between; color: var(--soft); text-decoration: none; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 4px 10px 20px; font-size: 16px; font-weight: 700; }
+.brand-icon { flex: 0 0 auto; border-radius: 7px; }
 .count { padding: 1px 8px; border-radius: 10px; background: var(--accent); color: var(--on-accent); font-size: 12px; }
 .card { padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); display: flex; flex-direction: column; gap: 12px; color: var(--text); text-decoration: none; }
 .card:hover { border-color: var(--edge); color: var(--text); }
