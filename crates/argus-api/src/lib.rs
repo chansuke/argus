@@ -13,6 +13,7 @@
 //! `ops.rs`; every transport and both frontends get it, and the host fails to compile
 //! until it implements the new `Handler` method.
 
+pub mod local;
 mod ops;
 pub mod place;
 pub mod vm;
