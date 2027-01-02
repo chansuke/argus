@@ -11,7 +11,7 @@ use crate::command::{CommandSpec, PlanEnv, Workdir};
 use crate::source::CheckVerdict;
 use crate::source::{Decoded, LeanMessage, LeanSeverity, Observation, SourceKind};
 
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// `LakeBuild`: `lake build` in `root` (stdout `LeanText`).
 /// `Files`: `lake env lean --json <file>` per file, run sequentially by a wrapper script
@@ -74,7 +74,7 @@ exit "$worst""#;
 /// it, as lake 4.35 prints them. Lake's own lines, and diagnostics without a location
 /// (`error: no such file ...`), are `Line`s.
 pub(crate) fn decode_text(bytes: &[u8]) -> Decoded {
-    let text = String::from_utf8_lossy(bytes);
+    let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
     let text = text.strip_suffix('\n').unwrap_or(&text);
     let message = text.split_once(": ").and_then(|(severity, rest)| {
         let severity = severity_of(severity)?;
@@ -112,7 +112,7 @@ pub(crate) fn decode_json(bytes: &[u8]) -> Decoded {
                 line: num(pos.get("line"))?,
                 col: num(pos.get("column"))?,
                 severity: severity_of(j.get("severity")?.as_str()?)?,
-                text: j.get("data")?.as_str()?.to_owned(),
+                text: j.get("data")?.as_str()?.replace("\r\n", "\n"),
             })
         });
     Decoded::one(match message {

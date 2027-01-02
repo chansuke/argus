@@ -7,7 +7,7 @@ use crate::ids::{FactId, RepoPath};
 use crate::source::CheckVerdict;
 use crate::source::{Decoded, Observation, SourceKind, TlcMessage};
 
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// JavaTlc: `java -XX:+UseParallelGC -cp <tla2tools.jar> tlc2.TLC -tool [-workers N]
 ///           [-config C.cfg] Spec.tla`
@@ -84,7 +84,7 @@ pub(crate) fn relative(from: Option<&RepoPath>, to: &RepoPath) -> String {
 /// One `@!@!@STARTMSG code:class @!@!@ ... @!@!@ENDMSG code @!@!@` block (the framer
 /// cut it), or a stray line -> `Line`.
 pub(crate) fn decode(bytes: &[u8]) -> Decoded {
-    let text = String::from_utf8_lossy(bytes);
+    let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
     let text = text.strip_suffix('\n').unwrap_or(&text);
     let Some(rest) = text.strip_prefix("@!@!@STARTMSG ") else {
         return Decoded::one(Observation::Line(text.to_owned()));
