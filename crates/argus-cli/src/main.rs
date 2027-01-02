@@ -121,9 +121,24 @@ fn parse(args: &[String]) -> Result<Command, Misuse> {
 /// will do: a reused one (a pid, a second) would make the host drop a new command as a
 /// repeat, so without one the user must name it.
 fn mint() -> Option<String> {
-    std::fs::read_to_string("/proc/sys/kernel/random/uuid")
-        .ok()
-        .map(|id| format!("cli-{}", id.trim()))
+    #[cfg(unix)]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+            .ok()
+            .map(|id| format!("cli-{}", id.trim()))
+    }
+    #[cfg(windows)]
+    {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let mut id = String::new();
+        for round in 0..2u64 {
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write_u64(round);
+            id.push_str(&format!("{:016x}", hasher.finish()));
+        }
+        Some(format!("cli-{id}"))
+    }
 }
 
 #[expect(

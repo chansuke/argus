@@ -1,17 +1,17 @@
-//! The host's Unix socket from the client side: `Hello` says who is calling, then each
+//! The host's local socket from the client side: `Hello` says who is calling, then each
 //! request is one `argus_api::ClientFrame` per line, answered by `ServerFrame`s.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 
+use argus_api::local::LocalStream;
 use argus_api::wire::Wire;
 use argus_api::{ApiError, ClientFrame, ServerFrame, Transport};
 use argus_json::Json;
 
 pub(crate) struct SocketTransport {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
+    reader: BufReader<LocalStream>,
+    writer: LocalStream,
     next_id: u32,
 }
 
@@ -29,13 +29,14 @@ impl SocketTransport {
         token: Option<String>,
         run: Option<String>,
     ) -> std::io::Result<SocketTransport> {
-        let stream = UnixStream::connect(path)?;
+        let (stream, local_token) = argus_api::local::connect(path)?;
         let writer = stream.try_clone()?;
         let mut transport = SocketTransport {
             reader: BufReader::new(stream),
             writer,
             next_id: 1,
         };
+        let token = token.or(local_token);
         transport.send(&ClientFrame::Hello { token, run })?;
         Ok(transport)
     }
