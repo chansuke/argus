@@ -20,6 +20,11 @@ const button = (name: string | RegExp) => screen.getByRole("button", { name });
 const job = "j1";
 
 describe("Glance", () => {
+  it("shows the argus icon in the sidebar", () => {
+    show(fakeHost(), { screen: "glance" });
+    expect(screen.getByRole("img", { name: "argus" })).toBeTruthy();
+  });
+
   it("keeps the host's order and opens the screen that answers each item", () => {
     const host = fakeHost();
     const item = (attention: Attention) => ({ job, title: "uploader retry", attention });

@@ -6,9 +6,29 @@
 
 use std::path::{Path, PathBuf};
 
-/// The program and arguments that run `program args...` under a PTY. `script` hands the
-/// command to `sh -c`, so every word is quoted, and `exec` lets the program replace that
-/// shell (a signal to the session reaches the program itself).
+/// The program and arguments that run `program args...` under a PTY. Linux `script`
+/// hands the command to `sh -c`, so every word is quoted, and `exec` lets the program
+/// replace that shell (a signal to the session reaches the program itself). macOS
+/// `script` takes the program and its words directly. Windows has no `script`; its
+/// children use pipes until a ConPTY backend is configured.
+#[cfg(target_os = "macos")]
+pub(crate) fn wrap(script: &Path, program: &Path, args: &[String]) -> (PathBuf, Vec<String>) {
+    let mut command = vec![
+        "-q".to_owned(),
+        "/dev/null".to_owned(),
+        program.to_string_lossy().into_owned(),
+    ];
+    command.extend(args.iter().cloned());
+    (script.to_path_buf(), command)
+}
+
+#[cfg(windows)]
+pub(crate) fn wrap(script: &Path, program: &Path, args: &[String]) -> (PathBuf, Vec<String>) {
+    let _ = script;
+    (program.to_path_buf(), args.to_vec())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn wrap(script: &Path, program: &Path, args: &[String]) -> (PathBuf, Vec<String>) {
     let mut command = format!("exec {}", shell_quote(&program.to_string_lossy()));
     for arg in args {
@@ -20,11 +40,12 @@ pub(crate) fn wrap(script: &Path, program: &Path, args: &[String]) -> (PathBuf, 
 }
 
 /// One word for `sh -c`: single-quoted, with `'` written as `'\''`.
+#[cfg(all(unix, not(target_os = "macos")))]
 fn shell_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::process::Stdio;

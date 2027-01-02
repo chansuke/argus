@@ -31,6 +31,10 @@ cd crates/argus-app
 cargo tauri dev
 ```
 
+The same desktop app also builds natively for Windows and macOS; see
+[Desktop builds](docs/desktop.md) for prerequisites, installers, platform icons
+and the WSL2 backend connection.
+
 Or run the host without a window, and drive it from the command line in another
 terminal:
 

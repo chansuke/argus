@@ -69,7 +69,11 @@ fn snapshot_workdir(spec: &CommandSpec) -> (GitOid, GitOid) {
 /// The hooks that report a permission prompt. Claude reads a decision from a
 /// `PermissionRequest` hook's output, so the command must never write any, and it must
 /// succeed whatever happens to argus.
+#[cfg(not(windows))]
 const CLAUDE_HOOKS: &str = r#"{"hooks":{"PermissionRequest":[{"hooks":[{"type":"command","command":"'/bin/argus' hook >/dev/null 2>&1 || :","timeout":10}]}],"Notification":[{"matcher":"permission_prompt","hooks":[{"type":"command","command":"'/bin/argus' hook >/dev/null 2>&1 || :","timeout":10}]}]}}"#;
+
+#[cfg(windows)]
+const CLAUDE_HOOKS: &str = r#"{"hooks":{"PermissionRequest":[{"hooks":[{"type":"command","command":"\"/bin/argus\" hook >NUL 2>&1 || exit /b 0","timeout":10}]}],"Notification":[{"matcher":"permission_prompt","hooks":[{"type":"command","command":"\"/bin/argus\" hook >NUL 2>&1 || exit /b 0","timeout":10}]}]}}"#;
 
 const CLAUDE_MCP: &str = r#"{"mcpServers":{"argus":{"command":"/bin/argus","args":["mcp"]}}}"#;
 
@@ -258,6 +262,7 @@ fn the_mcp_config_quotes_any_path_to_argus() {
 /// Runs the hook as Claude does (`sh -c`, the payload on stdin) with an `argus` at an
 /// awkward path that prints a decision, reads nothing, or is missing.
 #[test]
+#[cfg(unix)]
 fn a_permission_hook_never_decides_whatever_argus_does() {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;

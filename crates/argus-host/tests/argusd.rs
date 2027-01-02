@@ -5,7 +5,6 @@
 )]
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -31,6 +30,12 @@ fn argusd(home: &std::path::Path, args: &[&str]) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    for name in ["PATH", "SystemRoot"] {
+        if let Some(value) = std::env::var_os(name) {
+            c.env(name, value);
+        }
+    }
     c
 }
 
@@ -39,10 +44,11 @@ fn argusd_serves_the_api_on_the_socket_its_settings_name() {
     let dir = scratch();
     let socket = dir.join("s.sock");
     let config = dir.join("config.json");
+    let json_path = |path: &std::path::Path| path.display().to_string().replace('\\', "\\\\");
     let settings = format!(
         r#"{{"data_root": "{}", "socket": "{}", "skill_dirs": []}}"#,
-        dir.join("data").display(),
-        socket.display()
+        json_path(&dir.join("data")),
+        json_path(&socket)
     );
     std::fs::write(&config, settings).unwrap();
     let mut child = argusd(&dir, &["--config", config.to_str().unwrap()])
@@ -50,9 +56,9 @@ fn argusd_serves_the_api_on_the_socket_its_settings_name() {
         .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(20);
-    let stream = loop {
-        if let Ok(stream) = UnixStream::connect(&socket) {
-            break stream;
+    let (stream, local_token) = loop {
+        if let Ok(connected) = argus_api::local::connect(&socket) {
+            break connected;
         }
         if let Some(status) = child.try_wait().unwrap() {
             panic!("argusd exited: {status}");
@@ -64,8 +70,11 @@ fn argusd_serves_the_api_on_the_socket_its_settings_name() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let mut w = &stream;
-    w.write_all(b"{\"kind\":\"Hello\",\"token\":null,\"run\":null}\n")
-        .unwrap();
+    let hello = match local_token {
+        Some(token) => format!(r#"{{"kind":"Hello","token":"{token}","run":null}}"#),
+        None => r#"{"kind":"Hello","token":null,"run":null}"#.to_owned(),
+    };
+    w.write_all(format!("{hello}\n").as_bytes()).unwrap();
     w.write_all(b"{\"kind\":\"Call\",\"id\":1,\"op\":\"presets\",\"input\":{}}\n")
         .unwrap();
     let mut reply = String::new();

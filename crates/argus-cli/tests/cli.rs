@@ -7,7 +7,6 @@
 )]
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -36,7 +35,16 @@ impl Host {
     /// Accepts one client, reads `Hello` and one request, answers with `answer(id)` (one
     /// or more lines), and closes.
     fn serve(socket: &Path, answer: fn(u64) -> Vec<String>) -> Host {
-        let listener = UnixListener::bind(socket).unwrap();
+        #[cfg(unix)]
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        #[cfg(windows)]
+        let listener = {
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let endpoint = argus_api::local::Endpoint::new(port, argus_api::local::new_token());
+            endpoint.write(socket).unwrap();
+            listener
+        };
         let thread = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut seen = Vec::new();
@@ -70,7 +78,10 @@ impl Host {
     /// the stand-in's accept released by a connection of the test's own, which sends
     /// nothing.
     fn seen(self) -> [String; 2] {
+        #[cfg(unix)]
         drop(std::os::unix::net::UnixStream::connect(&self.socket));
+        #[cfg(windows)]
+        drop(argus_api::local::connect(&self.socket));
         let seen = self.thread.join().unwrap();
         <[String; 2]>::try_from(seen).unwrap_or_else(|seen| panic!("the client sent {seen:?}"))
     }
@@ -78,16 +89,24 @@ impl Host {
 
 /// `argus` with nothing from this environment but what the test names.
 fn argus(socket: &Path, args: &[&str], env: &[(&str, &str)], stdin: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_argus"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_argus"));
+    command
         .args(args)
         .env_clear()
         .env("ARGUS_SOCKET", socket)
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    // Windows needs its root and the GNU toolchain's runtime DLL directory to load the
+    // freshly built binary; neither is application configuration.
+    #[cfg(windows)]
+    for name in ["PATH", "SystemRoot"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command.spawn().unwrap();
     child.stdin.take().unwrap().write_all(stdin).unwrap();
     child.wait_with_output().unwrap()
 }
@@ -109,8 +128,20 @@ fn a_call_prints_the_hosts_reply() {
     let [hello, request] = host.seen();
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stdout), "{\"default\":\"x\"}\n");
-    // Run by the user: no run, no token.
+    // Run by the user: no run; Unix has no local token, Windows proves it read the endpoint.
+    #[cfg(unix)]
     assert_eq!(hello, r#"{"kind":"Hello","token":null,"run":null}"#);
+    #[cfg(windows)]
+    {
+        let endpoint = argus_api::local::Endpoint::read(&socket).unwrap();
+        assert_eq!(
+            hello,
+            format!(
+                r#"{{"kind":"Hello","token":"{}","run":null}}"#,
+                endpoint.token
+            )
+        );
+    }
     assert!(request.contains(r#""kind":"Call""#), "{request}");
     assert!(request.contains(r#""op":"presets""#), "{request}");
     assert!(request.contains(r#""input":{}"#), "{request}");

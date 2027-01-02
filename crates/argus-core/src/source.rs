@@ -30,7 +30,6 @@ impl SourceMeta {
     /// Deterministic id: reopening the same stream of the same attempt after a host
     /// restart resolves to the same log, so ingestion resumes instead of duplicating.
     pub fn derive_id(run: RunId, attempt: Attempt, origin: &SourceOrigin) -> SourceId {
-        use std::os::unix::ffi::OsStrExt;
         let mut key = Vec::new();
         key.extend_from_slice(&run.0.0.to_le_bytes());
         key.extend_from_slice(&attempt.0.to_le_bytes());
@@ -39,7 +38,7 @@ impl SourceMeta {
             SourceOrigin::Stderr => (1, b""),
             SourceOrigin::Terminal => (2, b""),
             SourceOrigin::Stdin => (3, b""),
-            SourceOrigin::File(p) => (4, p.as_os_str().as_bytes()),
+            SourceOrigin::File(p) => (4, p.as_os_str().as_encoded_bytes()),
             SourceOrigin::Hook => (5, b""),
         };
         key.push(tag);

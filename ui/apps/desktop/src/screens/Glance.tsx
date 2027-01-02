@@ -1,6 +1,7 @@
 import { activityText, age, agentName, attentionLabel, gateLabel, percent, stateLabel, type JobCard, type QueueEntry } from "@argus/client";
 import { useNow, useSubscription } from "@argus/client/react";
 import { useApi } from "../api";
+import { BrandIcon } from "../BrandIcon";
 import { Loaded, Pill, Status } from "../parts";
 import { href } from "../route";
 
@@ -14,10 +15,7 @@ export function Glance() {
     <div className="shell">
       <nav aria-label="Main" className="nav">
         <span className="brand">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F2B544" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" />
-            <circle cx="12" cy="12" r="3" />
-          </svg>
+          <BrandIcon />
           argus
         </span>
         <a href={href({ screen: "glance" })} aria-current="page">

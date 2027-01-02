@@ -176,3 +176,17 @@ impl From<std::io::Error> for LogError {
         LogError::Io(e)
     }
 }
+
+/// Makes a directory entry durable where the OS supports syncing a directory. Windows
+/// cannot open a directory as a `File` through std, and NTFS journals metadata itself.
+pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
+        Ok(())
+    }
+}

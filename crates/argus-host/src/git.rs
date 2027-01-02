@@ -561,6 +561,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "core.autocrlf", "false"]);
         std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
         std::fs::write(dir.join("b.txt"), "gone\n").unwrap();
         std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();

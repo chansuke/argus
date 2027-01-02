@@ -324,13 +324,24 @@ impl RepoPath {
     /// A path as an agent wrote it (absolute, or relative to its cwd = the worktree),
     /// made repo-relative. `None` when it points outside the worktree.
     pub fn within(worktree: &std::path::Path, agent_path: &str) -> Option<Self> {
-        let p = std::path::Path::new(agent_path);
-        let rel = if p.is_absolute() {
-            p.strip_prefix(worktree).ok()?
-        } else {
-            p
+        let slash = |s: &str| s.replace('\\', "/");
+        let worktree_text = slash(&worktree.to_string_lossy());
+        let worktree_text = worktree_text.trim_end_matches('/');
+        let agent_text = slash(agent_path);
+        let rel = match std::path::Path::new(agent_path).strip_prefix(worktree) {
+            Ok(rel) => slash(&rel.to_string_lossy()),
+            Err(_) if agent_text.starts_with(&format!("{worktree_text}/")) => {
+                agent_text[worktree_text.len() + 1..].to_owned()
+            }
+            Err(_)
+                if !std::path::Path::new(agent_path).is_absolute()
+                    && !agent_text.starts_with('/') =>
+            {
+                agent_text
+            }
+            Err(_) => return None,
         };
-        RepoPath::parse(rel.to_str()?)
+        RepoPath::parse(&rel)
     }
     pub fn as_str(&self) -> &str {
         &self.0

@@ -62,6 +62,10 @@ on its screens in a browser, run `argusd` with a loopback phone listener, then
 `pnpm dev` in `ui/apps/desktop` with `VITE_ARGUS_URL` and `VITE_ARGUS_TOKEN`
 set. `pnpm start` in `ui/apps/mobile` starts the phone app.
 
+The desktop app builds for Linux, macOS and Windows; see
+[desktop.md](desktop.md) for prerequisites, bundles, icons and the platform
+services behind the shared host.
+
 ## Wrappers in argus-host
 
 The host reads the clock only in `clock.rs` and builds child processes only

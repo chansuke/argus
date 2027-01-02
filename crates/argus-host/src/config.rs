@@ -297,7 +297,7 @@ pub fn read_host_config(path: &Path, defaults: &Defaults) -> Result<HostConfig, 
     host_config(text.as_deref(), defaults).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -428,5 +428,45 @@ mod tests {
                 .unwrap_or_else(|| panic!("{text}"));
             assert!(err.contains(named), "{text}: {err}");
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn native_windows_defaults_use_the_user_profile_and_app_data() {
+        let d = Defaults::from_env(|name| match name {
+            "USERPROFILE" => Some(r"C:\Users\me".into()),
+            "LOCALAPPDATA" => Some(r"C:\Users\me\AppData\Local".into()),
+            "APPDATA" => Some(r"C:\Users\me\AppData\Roaming".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(d.home, PathBuf::from(r"C:\Users\me"));
+        assert_eq!(
+            d.data_root,
+            PathBuf::from(r"C:\Users\me\AppData\Local\argus")
+        );
+        assert_eq!(
+            d.config,
+            PathBuf::from(r"C:\Users\me\AppData\Roaming\argus\config.json")
+        );
+        assert_eq!(d.socket, d.data_root.join("argus.endpoint"));
+
+        let c = host_config(None, &d).unwrap();
+        assert_eq!(c.data_root, d.data_root);
+        assert_eq!(c.socket, d.socket);
+        assert_eq!(c.skill_dirs, [d.home.join(".claude").join("skills")]);
+        assert_eq!(c.tools.claude, PathBuf::from("claude"));
+    }
+
+    #[test]
+    fn a_relative_windows_data_root_is_refused() {
+        let d = Defaults::from_env(|name| (name == "USERPROFILE").then(|| r"C:\Users\me".into()))
+            .unwrap();
+        let err = host_config(Some(r#"{"data_root": "relative"}"#), &d).unwrap_err();
+        assert!(err.contains("data_root"), "{err}");
     }
 }

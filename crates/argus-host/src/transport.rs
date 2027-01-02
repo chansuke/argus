@@ -5,14 +5,13 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use argus_api::local::LocalStream;
 use argus_api::wire::Wire;
 use argus_api::{Caller, ClientFrame, ServerFrame};
 use argus_core::ids::{Id128, RunId};
@@ -54,14 +53,17 @@ impl Drop for Serving {
     }
 }
 
-/// Unix socket, newline-delimited JSON frames. File mode 0600 (same user only): the
-/// socket is bound under a temporary name, restricted, then renamed into place, so it is
-/// never reachable with wider permissions. A leftover socket nobody answers on is
-/// replaced; one that answers means another host is serving, and is an error.
+/// Local socket, newline-delimited JSON frames. On Unix the socket file is mode 0600
+/// (same user only); on Windows it is a loopback TCP endpoint with a per-start token in
+/// the endpoint file. A leftover endpoint nobody answers on is replaced; one that
+/// answers means another host is serving, and is an error.
 ///
 /// `Hello { run, token }` with the token the runner handed that run (`ARGUS_TOKEN`)
-/// -> `Caller::Agent`; `Hello` with neither -> `Caller::Local`; anything else closes.
+/// -> `Caller::Agent`; a local `Hello` -> `Caller::Local`; anything else closes.
+#[cfg(unix)]
 pub fn serve_socket(host: Host, path: &Path) -> std::io::Result<Serving> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
     if path.exists() {
         if UnixStream::connect(path).is_ok() {
             return Err(std::io::Error::new(
@@ -87,9 +89,36 @@ pub fn serve_socket(host: Host, path: &Path) -> std::io::Result<Serving> {
         move || {
             let _ = UnixStream::connect(&wake_path);
         },
-        move |stream| socket_connection(host.clone(), stream),
+        move |stream| socket_connection(host.clone(), stream, None),
         Some(path.to_path_buf()),
         None,
+    ))
+}
+
+#[cfg(windows)]
+pub fn serve_socket(host: Host, path: &Path) -> std::io::Result<Serving> {
+    if path.exists() {
+        if argus_api::local::connect(path).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("{} is being served", path.display()),
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let addr = listener.local_addr()?;
+    let token = argus_api::local::new_token();
+    argus_api::local::Endpoint::new(addr.port(), token.clone()).write(path)?;
+    let wake_path = path.to_path_buf();
+    Ok(accept_loop(
+        move || listener.accept().map(|(s, _)| s),
+        move || {
+            let _ = argus_api::local::connect(&wake_path);
+        },
+        move |stream| socket_connection(host.clone(), stream, Some(token.clone())),
+        Some(path.to_path_buf()),
+        Some(addr),
     ))
 }
 
@@ -99,7 +128,7 @@ trait Conn: Send + Sized + 'static {
     fn close(&self);
 }
 
-impl Conn for UnixStream {
+impl Conn for LocalStream {
     fn clone_handle(&self) -> std::io::Result<Self> {
         self.try_clone()
     }
@@ -108,6 +137,7 @@ impl Conn for UnixStream {
     }
 }
 
+#[cfg(unix)]
 impl Conn for TcpStream {
     fn clone_handle(&self) -> std::io::Result<Self> {
         self.try_clone()
@@ -171,7 +201,7 @@ fn accept_loop<C: Conn>(
     }
 }
 
-fn socket_connection(host: Host, stream: UnixStream) {
+fn socket_connection(host: Host, stream: LocalStream, local_token: Option<String>) {
     let Ok(writer) = stream.try_clone() else {
         return;
     };
@@ -179,7 +209,7 @@ fn socket_connection(host: Host, stream: UnixStream) {
     let Some(hello) = read_line(&mut lines).and_then(|l| frame(&l)) else {
         return;
     };
-    let Some(caller) = socket_caller(&host, hello) else {
+    let Some(caller) = socket_caller(&host, hello, local_token.as_deref()) else {
         return;
     };
     let (out, writing) = writer_thread(move |text: String| {
@@ -198,13 +228,21 @@ fn socket_connection(host: Host, stream: UnixStream) {
     let _ = writing.join();
 }
 
-/// The caller a Unix-socket `Hello` establishes, if it may connect at all.
-fn socket_caller(host: &Host, hello: ClientFrame) -> Option<Caller> {
+/// The caller a local `Hello` establishes, if it may connect at all.
+fn socket_caller(host: &Host, hello: ClientFrame, local_token: Option<&str>) -> Option<Caller> {
     match hello {
         ClientFrame::Hello {
             run: None,
             token: None,
-        } => Some(Caller::Local),
+        } if local_token.is_none() => Some(Caller::Local),
+        ClientFrame::Hello {
+            run: None,
+            token: Some(token),
+        } if local_token
+            .is_some_and(|expected| crate::tokens::same(expected.as_bytes(), token.as_bytes())) =>
+        {
+            Some(Caller::Local)
+        }
         ClientFrame::Hello {
             run: Some(run),
             token: Some(token),
@@ -525,6 +563,7 @@ fn serve_blob(
     if w.write_all(head.as_bytes()).is_ok() {
         let _ = std::io::copy(&mut file, &mut w);
     }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 fn respond(mut stream: &TcpStream, status: &str, body: &[u8]) -> std::io::Result<()> {
@@ -533,13 +572,16 @@ fn respond(mut stream: &TcpStream, status: &str, body: &[u8]) -> std::io::Result
         body.len()
     );
     stream.write_all(head.as_bytes())?;
-    stream.write_all(body)
+    stream.write_all(body)?;
+    stream.shutdown(std::net::Shutdown::Write)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use argus_json::Json;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixListener;
     use std::sync::atomic::AtomicU32;
     use std::time::Duration;
 
@@ -563,19 +605,27 @@ mod tests {
     }
 
     struct Client {
-        lines: BufReader<UnixStream>,
+        lines: BufReader<LocalStream>,
     }
 
     impl Client {
         fn connect(path: &Path, hello: &str) -> Client {
-            let stream = UnixStream::connect(path).unwrap();
+            let (stream, local_token) = argus_api::local::connect(path).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
             let mut c = Client {
                 lines: BufReader::new(stream),
             };
-            c.send(hello);
+            if hello == LOCAL
+                && let Some(token) = local_token
+            {
+                c.send(&format!(
+                    r#"{{"kind":"Hello","token":"{token}","run":null}}"#
+                ));
+            } else {
+                c.send(hello);
+            }
             c
         }
         fn send(&mut self, line: &str) {
@@ -605,8 +655,17 @@ mod tests {
     #[test]
     fn a_local_client_calls_and_subscribes_over_the_socket() {
         let (host, serving, path) = serving();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        #[cfg(windows)]
+        {
+            let endpoint = argus_api::local::Endpoint::read(&path).unwrap();
+            assert_eq!(endpoint.token.len(), 64);
+        }
 
         let mut c = Client::connect(&path, LOCAL);
         c.send(r#"{"kind":"Call","id":1,"op":"presets","input":{}}"#);
@@ -685,8 +744,20 @@ mod tests {
         serving.stop();
         assert!(c.next().is_none());
 
-        // What a crashed host leaves behind: a socket file nobody listens on.
-        drop(UnixListener::bind(&path).unwrap());
+        // What a crashed host leaves behind: an endpoint nobody listens on.
+        #[cfg(unix)]
+        {
+            drop(UnixListener::bind(&path).unwrap());
+        }
+        #[cfg(windows)]
+        {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            argus_api::local::Endpoint::new(port, argus_api::local::new_token())
+                .write(&path)
+                .unwrap();
+        }
         assert!(path.exists());
         let serving = serve_socket(host.clone(), &path).unwrap();
         let mut c = Client::connect(&path, LOCAL);
