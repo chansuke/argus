@@ -795,6 +795,7 @@ fn a_frame_cut_short_after_indexing_is_corrupt_at_its_offset() {
 
 /// When the cut-off bytes cannot be kept, opening fails instead of dropping them.
 #[test]
+#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "measures that open fails without waiting"

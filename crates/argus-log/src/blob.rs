@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::LogError;
+use crate::{LogError, sync_dir};
 
 /// SHA-256 of a blob's bytes. Whole immutable files (simulator screenshots and
 /// recordings, TLC trace dumps) live here rather than in a log because they are fetched
@@ -54,7 +54,7 @@ impl BlobStore {
         let parent = dest.parent().expect("a blob path has a fan-out directory");
         fs::create_dir_all(parent)?;
         fs::rename(&tmp, &dest)?;
-        File::open(parent)?.sync_all()?;
+        sync_dir(parent)?;
         Ok((id, len))
     }
     pub fn path(&self, id: &BlobId) -> PathBuf {

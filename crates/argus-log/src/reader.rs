@@ -1,6 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
+use std::io::{self, BufReader, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use crate::frame::{self, FRAME_HEAD, FileHead, FrameHead};
@@ -82,11 +81,10 @@ impl LogReader {
             offset,
         };
         let mut head_bytes = [0u8; FRAME_HEAD];
-        self.file.read_exact_at(&mut head_bytes, offset)?;
+        read_exact_at(&self.file, &mut head_bytes, offset)?;
         let head = frame::decode_head(&head_bytes).ok_or_else(corrupt)?;
         let mut payload = vec![0u8; head.payload_len as usize];
-        self.file
-            .read_exact_at(&mut payload, offset + FRAME_HEAD as u64)?;
+        read_exact_at(&self.file, &mut payload, offset + FRAME_HEAD as u64)?;
         if head.seq != seq || !frame::verify(&head_bytes, &payload, &head) {
             return Err(corrupt());
         }
@@ -128,6 +126,30 @@ impl LogReader {
         self.last_stamp = scan.last_stamp;
         Ok(added)
     }
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut read = 0;
+    while read < buf.len() {
+        match file.seek_read(&mut buf[read..], offset + read as u64)? {
+            0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            n => read += n,
+        }
+    }
+    Ok(())
 }
 
 /// Buffered sequential reader over frames a [`LogReader`] already indexed.

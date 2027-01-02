@@ -4,13 +4,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::frame::{self, FileHead};
-use crate::{ActorKey, LogDir, LogError, Seq, Stamp};
+use crate::{ActorKey, LogDir, LogError, Seq, Stamp, sync_dir};
 
 /// The only handle that can append to one actor's log. Not `Clone`; holds the OS lock
 /// for its lifetime, so "two writers" cannot happen inside or across processes.
 #[derive(Debug)]
 pub struct LogWriter {
     file: File,
+    /// On Windows the writer lock lives in a sidecar file: locking the log itself would
+    /// make the mandatory byte-range lock block lock-free readers.
+    #[cfg(windows)]
+    _lock: File,
     actor: ActorKey,
     next: Seq,
     last_stamp: Option<Stamp>,
@@ -48,10 +52,24 @@ impl LogWriter {
         let path = dir.log_path(actor);
         let mut file = OpenOptions::new()
             .read(true)
-            .append(true)
+            .write(true)
             .create(true)
+            .truncate(false)
             .open(&path)?;
+        #[cfg(unix)]
         lock(&file, &path)?;
+        #[cfg(windows)]
+        let _lock = {
+            let lock_path = path.with_extension("lock");
+            let lock_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)?;
+            lock(&lock_file, &path)?;
+            lock_file
+        };
 
         let mut recovery = Recovery::default();
         let len = file.metadata()?.len();
@@ -64,6 +82,7 @@ impl LogWriter {
                 FileHead::Torn { bytes } if fresh.starts_with(&bytes) => {
                     recovery.quarantined = Some(quarantine(&mut file, &path, 0)?);
                     file.set_len(0)?;
+                    file.seek(SeekFrom::Start(0))?;
                     recovery.truncated_bytes = len;
                     create(&mut file, &fresh, dir.root())?
                 }
@@ -89,6 +108,8 @@ impl LogWriter {
             .map(|stamp| (Seq::from_persisted(next.get() - 1), stamp));
         let writer = LogWriter {
             file,
+            #[cfg(windows)]
+            _lock,
             actor: actor.clone(),
             next,
             last_stamp: scan.last_stamp,
@@ -109,6 +130,7 @@ impl LogWriter {
         }
         self.buf.clear();
         frame::encode(self.next, stamp, payload, &mut self.buf);
+        self.file.seek(SeekFrom::End(0))?;
         if let Err(e) = self.file.write_all(&self.buf) {
             // Leave no partial frame behind for the next append to follow.
             self.file.set_len(self.end)?;
@@ -199,7 +221,7 @@ fn quarantine(file: &mut File, path: &Path, from: u64) -> Result<PathBuf, LogErr
     file.seek(SeekFrom::Start(from))?;
     io::copy(file, &mut kept)?;
     kept.sync_all()?;
-    File::open(parent)?.sync_all()?;
+    sync_dir(parent)?;
     Ok(kept_path)
 }
 
@@ -207,7 +229,7 @@ fn quarantine(file: &mut File, path: &Path, from: u64) -> Result<PathBuf, LogErr
 fn create(file: &mut File, head: &[u8], root: &Path) -> Result<u64, LogError> {
     file.write_all(head)?;
     file.sync_all()?;
-    File::open(root)?.sync_all()?;
+    sync_dir(root)?;
     Ok(head.len() as u64)
 }
 
