@@ -94,14 +94,19 @@ pub(crate) fn launch(launch: &AgentLaunch, env: &PlanEnv) -> CommandSpec {
 /// hook prints, so the command prints nothing, and it succeeds even when argus cannot be
 /// reached. `timeout` (seconds) keeps a stuck host from holding the agent up.
 fn hook_settings(env: &PlanEnv) -> String {
+    #[cfg(not(windows))]
     let argus = env.tools.argus.to_string_lossy().replace('\'', r"'\''");
+    #[cfg(windows)]
+    let command = format!(
+        "\"{}\" hook >NUL 2>&1 || exit /b 0",
+        env.tools.argus.to_string_lossy()
+    );
+    #[cfg(not(windows))]
+    let command = format!("'{argus}' hook >/dev/null 2>&1 || :");
     let field = |k: &str, v: Json| (k.to_owned(), v);
     let hook = Json::Obj(vec![
         field("type", Json::str("command")),
-        field(
-            "command",
-            Json::str(format!("'{argus}' hook >/dev/null 2>&1 || :")),
-        ),
+        field("command", Json::str(command)),
         field("timeout", Json::Num(argus_json::Number::from_u64(10))),
     ]);
     let hooks = || field("hooks", Json::Arr(vec![hook.clone()]));
